@@ -29,16 +29,17 @@ Wallets that support ENRS ([Nautilus RFC-0001](https://github.com/nautls/nautilu
 { "name": "alice.erg", "address": "9f…" }
 ```
 
-The name comes back exactly as sent. Lookups ignore case, as on `/v1/resolve`. The manifest may be cached for 5 minutes; resolve answers and errors carry `Cache-Control: no-store`. Errors are `{ "error": { "code": "…", "message": "…" } }`:
+`name` is the canonical form: lowercase, trimmed, without emoji variation selectors (`ALICE.ERG` comes back as `alice.erg`). Wallets show it next to the address. The manifest may be cached for 5 minutes; resolve answers and errors carry `Cache-Control: no-store`. Errors are `{ "error": { "code": "…", "message": "…" } }`:
 
 | HTTP | `code` | When |
 | --- | --- | --- |
 | 400 | `invalid_name` | Not a `.erg` or `.ergo` name, a name with no web address (such as an `xn--` form), or no `name` |
-| 404 | `not_registered` | Not registered, or issued with a record that cannot be used (`invalid` below) |
+| 404 | `not_registered` | The registrar never issued this name |
+| 409 | `unresolvable` | Issued, but its record cannot be used (`invalid` below) |
 | 405 | `method_not_allowed` | Not `GET` or `HEAD` |
 | 410 | `expired` | The record's expiry height has passed |
 | 500 | `internal_error` | Unexpected server error |
-| 503 | `internal_error` | The index could not read the chain recently enough |
+| 503 | `unavailable` | The index could not read the chain recently enough, or is behind it. Never an address, `not_registered` or `expired` then |
 
 ## Registry
 

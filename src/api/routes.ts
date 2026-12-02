@@ -22,6 +22,8 @@ export const ENRS_MANIFEST = Object.freeze({
 	capabilities: Object.freeze({ resolution: Object.freeze({ suffixes: Object.freeze(['.erg', '.ergo']) }) })
 });
 const ENRS_HTTP_STATUS: Record<string, number> = { invalid_name: 400, not_registered: 404, expired: 410 };
+// 'invalid': the name was issued but its record cannot be used (duplicate or damaged). Never not_registered.
+const ENRS_UNRESOLVABLE = { status: 409, code: 'unresolvable', message: 'This name is registered but its record cannot be used.' };
 const NO_STORE = { 'cache-control': 'no-store' };
 
 function enrs(view: NameView, method: string, url: URL): RouteAnswer {
@@ -34,15 +36,15 @@ function enrs(view: NameView, method: string, url: URL): RouteAnswer {
 	try {
 		result = view.resolve(requested, { proof: false });
 	} catch (error) {
-		if (error instanceof IndexUnavailable) return fail(503, 'internal_error', error.message);
+		// Never an answer (or "not registered") from an index that may be behind the chain.
+		if (error instanceof IndexUnavailable) return fail(503, 'unavailable', error.message);
 		return fail(500, 'internal_error', 'Resolver error.');
 	}
-	// The name goes back exactly as requested: wallets drop an answer whose name differs.
-	if (result.found && validMainnetAddress(String(result.address))) return { status: 200, body: { name: requested, address: result.address }, headers: NO_STORE };
-	if (result.found) return fail(500, 'internal_error', 'Resolver error.');
-	if (ENRS_HTTP_STATUS[result.status]) return fail(ENRS_HTTP_STATUS[result.status], result.status, result.error);
-	// The standard has no code for an issued name whose record cannot be used ('invalid'): it does not resolve.
-	return fail(404, 'not_registered', 'This name does not resolve.');
+	// The name goes back in its canonical form (lowercase, no variation selectors); wallets show it next to the address.
+	if (result.found && validMainnetAddress(String(result.address))) return { status: 200, body: { name: result.name, address: result.address }, headers: NO_STORE };
+	if (!result.found && ENRS_HTTP_STATUS[result.status]) return fail(ENRS_HTTP_STATUS[result.status], result.status, result.error);
+	// Issued, but the record (or the address it holds) cannot be used.
+	return fail(ENRS_UNRESOLVABLE.status, ENRS_UNRESOLVABLE.code, ENRS_UNRESOLVABLE.message);
 }
 
 function answer(result: ReturnType<NameView['resolve']> | ReturnType<NameView['webRecords']>): RouteAnswer {

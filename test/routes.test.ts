@@ -28,12 +28,14 @@ describe('ENRS', () => {
 		expect((await get('/.well-known/enrs'))!.body).toEqual({ versions: [1], network: 'mainnet', name: 'Mew Names', capabilities: { resolution: { suffixes: ['.erg', '.ergo'] } } });
 		expect(ENRS_MANIFEST.capabilities.resolution.suffixes.every((suffix) => /[^1-9A-HJ-NP-Za-km-z]/.test(suffix))).toBe(true);
 		expect((await get('/v1/names/resolve?name=alice.erg'))).toEqual({ status: 200, body: { name: 'alice.erg', address: addressOf('alice') }, headers: { 'cache-control': 'no-store' } });
-		// The name comes back as requested: a wallet drops an answer whose name differs.
-		expect((await get('/v1/names/resolve?name=ALICE.erg'))!.body).toEqual({ name: 'ALICE.erg', address: addressOf('alice') });
+		// The name comes back in its canonical form; the wallet shows both when they differ.
+		expect((await get('/v1/names/resolve?name=ALICE.ERG'))!.body).toEqual({ name: 'alice.erg', address: addressOf('alice') });
+		expect((await get('/v1/names/resolve?name=%20alice.erg%20'))!.body).toEqual({ name: 'alice.erg', address: addressOf('alice') });
 		expect((await get('/v1/names/resolve?name=bob.erg'))!.body).toMatchObject({ address: addressOf('bob') });
 		expect((await get('/v1/names/resolve?name=nobody.erg'))).toMatchObject({ status: 404, body: { error: { code: 'not_registered' } } });
 		expect((await get('/v1/names/resolve?name=old.erg'))).toMatchObject({ status: 410, body: { error: { code: 'expired' } } });
-		expect((await get('/v1/names/resolve?name=seized.erg'))).toMatchObject({ status: 404, body: { error: { code: 'not_registered', message: 'This name does not resolve.' } } });
+		// Issued, but its record cannot be used: never not_registered, which reads as "free to register".
+		expect((await get('/v1/names/resolve?name=seized.erg'))).toMatchObject({ status: 409, body: { error: { code: 'unresolvable' } }, headers: { 'cache-control': 'no-store' } });
 		expect((await get('/v1/names/resolve?name=not%20a%20name'))).toMatchObject({ status: 400, body: { error: { code: 'invalid_name' } } });
 		expect((await get('/v1/names/resolve?name=$alice'))).toMatchObject({ status: 400, body: { error: { code: 'invalid_name' } } });
 		expect((await get('/v1/names/resolve'))).toMatchObject({ status: 400, body: { error: { code: 'invalid_name' } } });
@@ -42,10 +44,10 @@ describe('ENRS', () => {
 		expect((await get('/v1/names/resolve/x'))).toBeNull();
 	});
 
-	it('answers internal_error, never not_registered, while the index is not ready or stale', async () => {
+	it('answers unavailable, never an address or not_registered, while the index is not ready or stale', async () => {
 		const { get } = world();
-		expect((await get('/v1/names/resolve?name=alice.erg'))).toMatchObject({ status: 503, body: { error: { code: 'internal_error' } }, headers: { 'cache-control': 'no-store' } });
-		expect((await get('/v1/names/resolve?name=nobody.erg'))).toMatchObject({ status: 503, body: { error: { code: 'internal_error' } } });
+		expect((await get('/v1/names/resolve?name=alice.erg'))).toMatchObject({ status: 503, body: { error: { code: 'unavailable' } }, headers: { 'cache-control': 'no-store' } });
+		expect((await get('/v1/names/resolve?name=nobody.erg'))).toMatchObject({ status: 503, body: { error: { code: 'unavailable' } } });
 		expect((await get('/.well-known/enrs'))).toMatchObject({ status: 200 });
 	});
 });

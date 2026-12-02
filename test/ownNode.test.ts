@@ -112,7 +112,7 @@ describe('own-node mode (a node with extraIndex, no explorer)', () => {
 		clock += 10_000;
 		expect(await sync.index.poll()).toBe(true);
 		expect((await get('/v1/resolve?name=alice.erg'))).toMatchObject({ status: 502, body: { error: expect.stringContaining('behind') } });
-		expect((await get('/v1/names/resolve?name=alice.erg'))).toMatchObject({ status: 503, body: { error: { code: 'internal_error' } } });
+		expect((await get('/v1/names/resolve?name=alice.erg'))).toMatchObject({ status: 503, body: { error: { code: 'unavailable' } } });
 		expect((await get('/v1/health'))).toMatchObject({ status: 503 });
 		expect(() => dns.activeNames()).toThrow('behind');
 		// Far behind: refreshes fail outright.

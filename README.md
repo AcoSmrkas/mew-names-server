@@ -27,7 +27,7 @@ Run one service or both in one process. When both run, they share one chain sync
 | `GET /v1/resolve/batch?names=alice.erg,bob.ergo` | Up to 50 names at once |
 | `GET /v1/reverse?address=9f…` | The names an address controls or resolves to |
 | `GET /v1/search?q=ali&limit=20` | Names that start with a string, and whether the exact name is free |
-| `GET /v1/names?offset=0&limit=100` | Every active name, sorted |
+| `GET /v1/names?offset=0&limit=100` | Every name record, sorted, with its status (active, expired or not valid) |
 | `GET /v1/web-records?name=alice.erg` | A name's web records (the DNS data) |
 | `GET /v1/health` | Sync status |
 | `GET /.well-known/enrs` | ENRS manifest |

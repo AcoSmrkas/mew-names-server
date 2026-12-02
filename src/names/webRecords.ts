@@ -16,7 +16,9 @@
  *                   AAAA (28)  16-byte IPv6 address
  *                   CNAME (5), NS (2)  target name as lowercase ASCII, no trailing dot
  *                   TXT (16)   one UTF-8 string, at most 255 bytes
- *                   DS (43)    key tag (2), algorithm (1), digest type (1), digest
+ *                   DS (43)    key tag (2), algorithm (1), digest type (1), digest:
+ *                              digest type 1 (SHA-1, 20 bytes), 2 (SHA-256, 32 bytes)
+ *                              or 4 (SHA-384, 48 bytes)
  *                   TLSA (52)  usage (1), selector (1), matching type (1), digest:
  *                              matching type 1 (SHA-256, 32 bytes) or 2 (SHA-512, 64 bytes);
  *                              usage 2 or 3 (no CA issues certificates for these TLDs),
@@ -99,6 +101,9 @@ function formatIpv6(bytes: Uint8Array) {
 	return `${hex.slice(0, start).join(':')}::${hex.slice(start + length).join(':')}`;
 }
 
+/** DS digest types and their lengths. Others (0, GOST, unassigned) are refused: resolvers cannot use them. */
+const DS_DIGEST_BYTES: Record<number, number> = { 1: 20, 2: 32, 4: 48 };
+
 /** Digests only: a full certificate (matching type 0) does not fit in a record. */
 const TLSA_DIGEST_BYTES: Record<number, number> = { 1: 32, 2: 64 };
 const validTlsa = (usage: number, selector: number, matching: number, digestBytes: number) =>
@@ -140,7 +145,7 @@ function encodeData(record: WebRecord): Uint8Array | null {
 			if (!match) return null;
 			const [keyTag, algorithm, digestType] = [Number(match[1]), Number(match[2]), Number(match[3])];
 			const digest = match[4];
-			if (keyTag > 65535 || algorithm > 255 || digestType > 255 || digest.length % 2 || digest.length < 2 || digest.length > 128) return null;
+			if (keyTag > 65535 || algorithm > 255 || DS_DIGEST_BYTES[digestType] !== digest.length / 2) return null;
 			return Uint8Array.from([keyTag >> 8, keyTag & 0xff, algorithm, digestType, ...digest.match(/../g)!.map((pair) => Number.parseInt(pair, 16))]);
 		}
 		case 'TLSA': {
@@ -174,7 +179,7 @@ function decodeData(type: WebRecordType, data: Uint8Array): string | null {
 				return null;
 			}
 		case 'DS': {
-			if (data.length < 5) return null;
+			if (data.length < 5 || DS_DIGEST_BYTES[data[3]] !== data.length - 4) return null;
 			const digest = Array.from(data.slice(4), (byte) => byte.toString(16).padStart(2, '0')).join('');
 			return `${(data[0] << 8) | data[1]} ${data[2]} ${data[3]} ${digest}`;
 		}

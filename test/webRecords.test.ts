@@ -11,9 +11,24 @@ describe('web records format', () => {
 			{ host: 'www', type: 'CNAME', value: 'example.netlify.app' },
 			{ host: '_dnslink', type: 'TXT', value: 'dnslink=/ipfs/bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi' },
 			{ host: 'shop', type: 'NS', value: 'ns1.example.com' },
-			{ host: 'shop', type: 'DS', value: '12345 13 2 49fd46e6c4b45c55d4ac69cbd3cd34ac1afe51de' }
+			{ host: 'shop', type: 'DS', value: '12345 13 1 49fd46e6c4b45c55d4ac69cbd3cd34ac1afe51de' }
 		];
 		expect(roundTrip(records)).toEqual(records);
+	});
+
+	it('takes DS digests of types 1, 2 and 4 at their own length, and no other type', () => {
+		const ds = (value: string): WebRecord[] => [{ host: 'shop', type: 'NS', value: 'ns1.example.com' }, { host: 'shop', type: 'DS', value }];
+		for (const value of [`1 13 1 ${'ab'.repeat(20)}`, `1 13 2 ${'ab'.repeat(32)}`, `1 13 4 ${'ab'.repeat(48)}`]) expect(roundTrip(ds(value)), value).toEqual(ds(value));
+		for (const value of ['12345 13 2 abcd', `1 13 2 ${'ab'.repeat(20)}`, `1 13 2 ${'ab'.repeat(48)}`, `1 13 1 ${'ab'.repeat(32)}`, `1 13 4 ${'ab'.repeat(32)}`, `1 13 2 ${'a'.repeat(63)}`,
+			`1 13 0 ${'ab'.repeat(32)}`, `1 13 3 ${'ab'.repeat(32)}`, `1 13 5 ${'ab'.repeat(32)}`, `1 13 255 ${'ab'.repeat(48)}`]) {
+			expect(checkWebRecords(ds(value)), value).toMatch(/not a valid DS/);
+		}
+		// Bytes written without the SDK: a short SHA-256 digest makes the whole set ignored.
+		const good = encodeWebRecords(ds(`1 13 2 ${'ab'.repeat(32)}`));
+		// The DS entry ends the set: its length byte, then key tag, algorithm, digest type, digest.
+		const short = Uint8Array.from([...good.slice(0, -37), 8, ...good.slice(-36, -32), ...good.slice(-32, -28)]);
+		expect(decodeWebRecords(good)).toHaveLength(2);
+		expect(decodeWebRecords(short)).toEqual([]);
 	});
 
 	it('encodes no records as no bytes', () => {

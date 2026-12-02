@@ -13,7 +13,7 @@ const SITE: WebRecord[] = [
 	{ host: 'a.deep', type: 'A', value: '192.0.2.51' },
 	{ host: 'shop', type: 'NS', value: 'ns1.example.com' },
 	{ host: 'shop', type: 'NS', value: 'ns2.example.com' },
-	{ host: 'shop', type: 'DS', value: '12345 13 2 abcd' }
+	{ host: 'shop', type: 'DS', value: `12345 13 2 ${'ab'.repeat(32)}` }
 ];
 const zone: ZoneData = {
 	zones: ['erg', 'ergo'],
@@ -104,7 +104,7 @@ describe('zone answers', () => {
 		expect(ask('shop.alice.erg', TYPE.NS).aa).toBe(false);
 		const ds = ask('shop.alice.erg', TYPE.DS);
 		expect(ds.aa).toBe(true);
-		expect(Array.from(ds.answers[0].data)).toEqual([0x30, 0x39, 13, 2, 0xab, 0xcd]);
+		expect(Array.from(ds.answers[0].data)).toEqual([0x30, 0x39, 13, 2, ...new Array(32).fill(0xab)]);
 		// A whole name can be delegated.
 		expect(ask('www.delegated.erg', TYPE.A).authority[0].name).toBe('delegated.erg');
 	});

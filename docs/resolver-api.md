@@ -61,7 +61,7 @@ The index starts from the registrar's directory and reads the box holding each i
 | 400 | The request is malformed (bad name, bad address, too many names, a `limit` or `offset` that is not a plain number) | Fix the input |
 | 404 | The name does not resolve; `status` says why | Tell the user; send nothing |
 | 502 | The server could not read the chain recently enough | Show an error; **never** treat it as "not registered" and never fall back to another address |
-| 503 | Busy (batch and reverse lookups only) | Try again after `Retry-After` seconds |
+| 503 | Busy (batch lookups only) | Try again after `Retry-After` seconds |
 
 Error bodies are `{ "error": "…" }`; a 404 from a name lookup adds `name` and `status`:
 

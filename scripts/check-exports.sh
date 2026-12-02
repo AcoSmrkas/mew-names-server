@@ -4,7 +4,7 @@
 # with esbuild. The imports must load without starting anything.
 #
 #   scripts/check-exports.sh                      pack the working tree
-#   scripts/check-exports.sh <tarball | git URL>  e.g. git+file:///path/to/repo#v0.1.0
+#   scripts/check-exports.sh <tarball | git URL>  e.g. git+file:///path/to/repo#v0.1.1
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)

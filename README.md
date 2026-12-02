@@ -127,7 +127,7 @@ All settings come from environment variables. [.env.example](.env.example) lists
 | `MEW_NAMES_DNS_ZONES` | `erg,ergo` | Zones to answer |
 | `MEW_NAMES_DNS_MAX_STALE` | `900` | Seconds to keep answering after the chain could not be read; then SERVFAIL |
 | `MEW_NAMES_DNS_RATE` | `20` | UDP queries a second per client network (/24 or /56); bursts up to twice that |
-| `MEW_NAMES_DNS_SIGN_RATE` | `500` | Signed answers a second for all clients together, UDP and TCP; past that, answers are truncated |
+| `MEW_NAMES_DNS_SIGN_RATE` | `500` | Signed answers a second for all clients together, over UDP and as many again over TCP; past that, answers are truncated |
 | `MEW_NAMES_DNS_KEY_FILE` | none | DNSSEC signing key (PEM). Without one, answers are unsigned. |
 | `MEW_NAMES_DNS_STANDBY_KEY_FILE` | none | A second key, published but not used to sign, for a key change |
 | `MEW_NAMES_DNS_SIGNED` | off | `1` refuses to start without a signing key. Set it once a DS is published. |
@@ -248,9 +248,9 @@ For port 53, set `MEW_NAMES_DNS_PORT=53` and `MEW_NAMES_DNS_LISTEN` to the publi
 
 ## Operations
 
-- **Caches.** The state directory holds one file, the registrar's directory of issued names (`v6-directory.json`). It is checked against the chain on every sync and rebuilt when it does not match. Deleting it is safe; the next start rebuilds it from the chain. If the directory cannot be written, the server says so at start and keeps the cache in memory. Everything else is kept in memory.
+- **Caches.** The state directory holds one file, the registrar's directory of issued names (`v6-directory.json`). It is checked against the chain on every sync and rebuilt when it does not match. If the rebuild does not match either, the chain source is giving answers that disagree: the server keeps syncing from the saved copy and rebuilds from the start again after 10 minutes. Deleting it is safe; the next start rebuilds it from the chain. If the directory cannot be written, the server says so at start and keeps the cache in memory. Everything else is kept in memory.
 - **Staleness.** The server never answers from old data. If the chain cannot be read for longer than the services' limits, or the answers trail the node by more than 2 blocks, DNS answers SERVFAIL and the API answers 502 (503 on `/v1/health` and the ENRS paths). It never answers "not registered" for a name it could not check. A refresh also fails while the node's box index is more than 30 blocks behind the node.
-- **Rate limits.** DNS limits UDP queries per client network and signed answers in total, and caps TCP connections per client network ([docs/nameserver.md](docs/nameserver.md#limits)). The API runs at most 2 batch or reverse lookups at a time for all clients together and queues 32 more; past that it answers 503 with `Retry-After`. Set per-client limits in the proxy.
+- **Rate limits.** DNS limits UDP queries per client network and signed answers (one budget for UDP, one for TCP), and caps TCP connections per client network ([docs/nameserver.md](docs/nameserver.md#limits)). The API runs at most 4 batch lookups at a time for all clients together and queues 256 more; past that it answers 503 with `Retry-After`. Set per-client limits in the proxy.
 - **Busy hosts.** DNS and the API share one thread. On a busy public host, run them as two processes, one with `--services dns` and one with `--services api`, each with its own state directory. Each syncs the chain on its own.
 - **Logs.** The server logs to stdout: its settings at start, sync failures and recoveries, and when DNS starts or stops answering. Errors that clients can cause are logged at most once a minute. It sends no telemetry.
 - **IPv4 first.** The server looks up host names IPv4 first and does not try IPv6 and IPv4 in parallel. This suits hosts without IPv6 egress, and works on hosts with it.
@@ -272,7 +272,7 @@ None of these modules does anything when imported. Add the repository as a depen
 
 ```json
 "dependencies": {
-  "mew-names-server": "github:AcoSmrkas/mew-names-server#v0.1.0"
+  "mew-names-server": "github:AcoSmrkas/mew-names-server#v0.1.1"
 }
 ```
 
@@ -289,7 +289,7 @@ const sync = createNameSync({
 sync.start();
 
 const view = sync.index.view({ maxStaleMs: 300_000, maxLagBlocks: 2 });
-const answer = handleRequest(view, 'GET', '/v1/resolve?name=alice.erg');
+const answer = await handleRequest(view, 'GET', '/v1/resolve?name=alice.erg');
 // answer: { status, body, headers } or null for a path it does not serve
 ```
 

@@ -6,7 +6,7 @@ The nameserver is an authoritative DNS server for the Handshake TLDs `erg` and `
 
 - `name.erg` and any host below it (`www.name.erg`, `_dnslink.name.erg`) come from the records of the V6 name `name.erg`.
 - A, AAAA, CNAME, TXT and TLSA are answered authoritatively. A CNAME answers every type at its host, ANY included.
-- An A or AAAA query at a CNAME whose target is outside `erg` and `ergo` also gets the target's addresses after the CNAME, unsigned. Some resolvers ask this server for the target and would otherwise be refused. The server looks the targets up in the background (`src/dns/targets.ts`): each address family on its own, every 30 seconds, and a second after a family's TTL runs out when that comes sooner (at most every 5 seconds). Answers carry the TTL that is left; expired addresses go out only while that family's lookups fail, with a 30-second TTL for at most an hour. Otherwise an expired family gets the CNAME alone until its next lookup. A query never triggers a lookup. Only public addresses are served: loopback, private, link-local, multicast, documentation and other reserved addresses (and their IPv4-mapped forms) are dropped.
+- An A or AAAA query at a CNAME whose target is outside `erg` and `ergo` also gets the target's addresses after the CNAME, unsigned. Some resolvers ask this server for the target and would otherwise be refused. The server looks the targets up in the background (`src/dns/targets.ts`): each address family on its own, every 30 seconds, and a second after a family's TTL runs out when that comes sooner (at most every 5 seconds). Answers carry the TTL that is left; expired addresses go out only while that family's lookups fail, with a 30-second TTL for at most an hour. Otherwise an expired family gets the CNAME alone until its next lookup. A query never triggers a lookup. Only public addresses are served: loopback, private, link-local, multicast, documentation and other reserved addresses are dropped, and so are IPv6 addresses that carry an IPv4 address inside (IPv4-mapped, NAT64, 6to4 and Teredo).
 - A host with NS records is delegated: queries at or below it get a referral to those nameservers. DS at that host is answered here, so an owner can sign their own zone.
 - A name that is not registered, has expired, or whose record is not valid answers NXDOMAIN. A name that exists but has no record of the asked type answers NOERROR with no data. Both carry the zone's SOA. When the zones are signed, a query with the DO bit (every validating resolver sends it) gets NOERROR for a missing name too, with an NSEC that proves it is missing (see below).
 - Emoji names are asked for in their ASCII form: `🐱.erg` is `xn--5o8h.erg`. A name with no DNS form of its own (an ASCII label starting `xn--`, an emoji that maps to other text, or a form longer than 63 characters) gets no DNS.
@@ -22,11 +22,11 @@ A name only resolves from the box holding the NFT that Registrar V6 issued for i
 
 ## Limits
 
-- UDP queries per client network (/24 or /56): 20 a second, burst 40 (`MEW_NAMES_DNS_RATE`). Up to 100,000 networks are tracked; past that, new networks share one bucket of 20 a second until networks that went quiet for a minute are dropped. UDP answers are capped at 1,232 bytes; larger answers are truncated so the client retries over TCP.
-- Signed answers for all clients together, UDP and TCP: 500 a second (`MEW_NAMES_DNS_SIGN_RATE`). Past that they are truncated; over UDP, clients retry over TCP, which cannot be spoofed.
+- UDP queries per client network (/24 or /56): 20 a second, burst 40 (`MEW_NAMES_DNS_RATE`). The limits are kept in a fixed array of 65,536 buckets; a keyed hash with a random key per process picks a network's bucket. Nothing fills up, however many networks send, and nobody can aim at another network's bucket. Networks that share a bucket share its rate. UDP answers are capped at 1,232 bytes; larger answers are truncated so the client retries over TCP.
+- Signed answers for all clients together: 500 a second over UDP and 500 a second over TCP (`MEW_NAMES_DNS_SIGN_RATE`). Past that they are truncated. Over UDP, clients then retry over TCP, which cannot be spoofed and has its own budget, so a UDP flood does not use it up.
 - TCP: 8 connections per client network (/24 or /56), 5 times the UDP rate per network, 100 queries and 30 seconds per connection, 10 seconds idle, 200 connections in all. A client that stops reading is dropped.
 - Query names with bytes other than letters, digits, `-` and `_`, or longer than 255 bytes, answer FORMERR.
-- Errors a client can cause are logged at most once a minute.
+- Errors a client can cause are logged at most once a minute for each kind (CNAME lookups, UDP queries, sockets).
 
 ## DNSSEC and DANE
 

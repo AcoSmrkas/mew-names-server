@@ -91,9 +91,10 @@ export type DirectoryConfig = {
 };
 
 /**
- * After the history read again from the start fails too, it is read in full
- * again no sooner than this. Syncs from the saved copy, which read only the
- * newest transactions, go on at every poll meanwhile.
+ * After a read of the whole history fails on a digest, the whole history is
+ * read again no sooner than this, unless the registrar box changes first.
+ * Syncs from a saved copy that reads only the newest transactions go on at
+ * every poll meanwhile.
  */
 export const FULL_READ_RETRY_MS = 600_000;
 
@@ -102,7 +103,10 @@ export type DirectorySync = { state: DirectoryState; tip: Box };
 /** The saved directory cannot be replayed or does not rebuild the live tree. */
 class CacheMismatch extends Error {}
 /** Registrations from the chain do not rebuild the digests the registrar boxes hold. */
-class DigestMismatch extends Error {}
+class DigestMismatch extends Error {
+	/** The read went back to genesis: the whole history. */
+	whole = false;
+}
 
 export function createV6Directory(config: DirectoryConfig) {
 	const { source } = config;
@@ -129,6 +133,8 @@ export function createV6Directory(config: DirectoryConfig) {
 	let unsaved: DirectoryState | null = null;
 	// When reading the whole history again last failed on a digest.
 	let fullReadFailedAt = -Infinity;
+	// A sync that had to read the whole history and failed on a digest: the box it read up to.
+	let wholeReadFailed: { tipBoxId: string; at: number; error: Error } | null = null;
 
 	/** The operations up to `tip`, continuing from `saved` where it is an ancestor. */
 	async function rebuild(saved: DirectoryState, tip: Box): Promise<DirectoryState> {
@@ -175,19 +181,20 @@ export function createV6Directory(config: DirectoryConfig) {
 
 		// A saved tip that is not an ancestor of the live box (a reorg, or a
 		// different registry) means the cache is stale: rebuild from genesis.
+		const mismatch = (message: string) => Object.assign(new DigestMismatch(message), { whole: reachedGenesis });
 		const operations: Operation[] = reachedGenesis ? [] : [...saved.operations];
 		if (reachedGenesis) prover = replay([]);
 		const known = new Set(operations.map((operation) => operation.name));
 		for (const entry of found.reverse()) {
 			const op = known.has(entry.name) ? 'Update' : 'Insert';
 			const result = prover.performOneOperation({ tag: op, key: bytes(entry.key), value: bytes(entry.value) });
-			if (!result.success) throw new DigestMismatch(`V6 registration of ${entry.name} cannot be replayed.`);
+			if (!result.success) throw mismatch(`V6 registration of ${entry.name} cannot be replayed.`);
 			prover.generateProof();
-			if (treeConstant(prover.digest()) !== entry.digest?.toLowerCase()) throw new DigestMismatch(`V6 directory digest diverges at ${entry.transactionId}.`);
+			if (treeConstant(prover.digest()) !== entry.digest?.toLowerCase()) throw mismatch(`V6 directory digest diverges at ${entry.transactionId}.`);
 			known.add(entry.name);
 			operations.push({ op, name: entry.name, key: entry.key, value: entry.value, transactionId: entry.transactionId });
 		}
-		if (treeConstant(prover.digest()) !== live) throw new DigestMismatch('Rebuilt V6 directory does not match the live registrar.');
+		if (treeConstant(prover.digest()) !== live) throw mismatch('Rebuilt V6 directory does not match the live registrar.');
 		return { version: STATE_VERSION, tipBoxId: tip.boxId, operations };
 	}
 
@@ -195,10 +202,22 @@ export function createV6Directory(config: DirectoryConfig) {
 		const loaded = unsaved ?? (await config.load());
 		const saved = loaded?.version === STATE_VERSION && Array.isArray(loaded.operations) && typeof loaded.tipBoxId === 'string' ? loaded : emptyState();
 		const tip = await liveRegistry();
+		// The last sync at this same registrar box read the whole history and failed
+		// on a digest: wait for a new box, or for FULL_READ_RETRY_MS, before reading
+		// it all again.
+		if (wholeReadFailed?.tipBoxId === tip.boxId && now() - wholeReadFailed.at < FULL_READ_RETRY_MS) throw wholeReadFailed.error;
 		let next: DirectoryState;
 		try {
 			next = await rebuild(saved, tip);
 		} catch (error) {
+			if (error instanceof DigestMismatch && error.whole) {
+				// That read went back to genesis, as a read from the start would (no saved
+				// copy, or one whose tip is not on this chain): nothing cheaper to try.
+				if (!wholeReadFailed) log(`V6 directory: the registrar history does not match its digests (${error.message}); reading it again when the registrar changes, or in 10 minutes.`);
+				wholeReadFailed = { tipBoxId: tip.boxId, at: now(), error };
+				fullReadFailedAt = now();
+				throw error;
+			}
 			// A saved copy that cannot be replayed, or does not lead to the live
 			// tree, is dropped once and the history read again from the start. If
 			// that fails on a digest too, the source does not agree with itself:
@@ -216,6 +235,7 @@ export function createV6Directory(config: DirectoryConfig) {
 			}
 		}
 		fullReadFailedAt = -Infinity;
+		wholeReadFailed = null;
 		if (next === saved && !unsaved) return { state: next, tip };
 		try {
 			await config.save(next);

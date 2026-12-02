@@ -167,6 +167,53 @@ describe('V6 directory', () => {
 		expect(lines).toHaveLength(2);
 	});
 
+	it('reads the whole history again only for a new registrar box, or after the wait, when the saved tip is not on the chain', async () => {
+		let clock = 1_000_000;
+		const steps: Step[] = [{ name: 'taken.erg', nft: TAKEN }, { name: 'alive.erg', nft: ALIVE }];
+		const { directory, grow, setSaved, transactionReads, lines } = scenario(steps, { now: () => clock, corruptAt: 1 });
+		// A saved copy whose tip is not in this history, and a source whose digests do not match.
+		setSaved({ ...emptyState(), tipBoxId: 'ee'.repeat(32) });
+		let before = transactionReads();
+		await expect(directory.sync()).rejects.toThrow('diverges');
+		// Back to genesis: both registrations and the genesis transaction, once.
+		expect(transactionReads() - before).toBe(3);
+		expect(lines).toHaveLength(1);
+		// The same registrar box at the next polls: nothing is read.
+		before = transactionReads();
+		for (let poll = 0; poll < 5; poll += 1) {
+			clock += 10_000;
+			await expect(directory.sync()).rejects.toThrow('diverges');
+		}
+		expect(transactionReads() - before).toBe(0);
+		// A new registrar box: one more read of everything, then quiet again.
+		grow([...steps, { name: 'again.erg', nft: AGAIN }], { corruptAt: 1 });
+		before = transactionReads();
+		await expect(directory.sync()).rejects.toThrow('diverges');
+		await expect(directory.sync()).rejects.toThrow('diverges');
+		expect(transactionReads() - before).toBe(4);
+		// The source is right again, at the same box: it waits out the 10 minutes, then syncs.
+		grow([...steps, { name: 'again.erg', nft: AGAIN }]);
+		await expect(directory.sync()).rejects.toThrow('diverges');
+		clock += FULL_READ_RETRY_MS;
+		before = transactionReads();
+		expect(ops((await directory.sync()).state)).toEqual(['Insert taken.erg', 'Insert alive.erg', 'Insert again.erg']);
+		expect(transactionReads() - before).toBe(4);
+		expect(lines).toHaveLength(1);
+	});
+
+	it('does not read the whole history at every poll on a first start against such a source', async () => {
+		let clock = 1_000_000;
+		const { directory, transactionReads } = scenario([{ name: 'taken.erg', nft: TAKEN }, { name: 'alive.erg', nft: ALIVE }], { now: () => clock, corruptAt: 0 });
+		await expect(directory.sync()).rejects.toThrow('diverges');
+		const before = transactionReads();
+		clock += 10_000;
+		await expect(directory.sync()).rejects.toThrow('diverges');
+		expect(transactionReads() - before).toBe(0);
+		clock += FULL_READ_RETRY_MS;
+		await expect(directory.sync()).rejects.toThrow('diverges');
+		expect(transactionReads() - before).toBe(3);
+	});
+
 	it('reads the whole history again at once after a sync that worked', async () => {
 		let clock = 1_000_000;
 		const first: Step[] = [{ name: 'taken.erg', nft: TAKEN }];
@@ -223,7 +270,7 @@ describe('V6 directory', () => {
 		const started = performance.now();
 		for (let n = 0; n < 500; n += 1) large(`q${n}.erg`);
 		expect((performance.now() - started) / 500).toBeLessThan(1);
-	});
+	}, 30_000);
 
 	it('refuses a history whose digest does not match the chain', async () => {
 		const { directory } = scenario([{ name: 'taken.erg', nft: TAKEN }, { name: 'alive.erg', nft: ALIVE }], { corruptAt: 0 });

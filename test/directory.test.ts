@@ -1,3 +1,4 @@
+import { verifyAvlLookup } from '@ergots/avltree';
 import { describe, expect, it } from 'vitest';
 import { createV6Directory, emptyState, FULL_READ_RETRY_MS, lookupProver, nameKey, replay, type DirectoryState, type Operation } from '../src/chain/directory';
 import { createChainSource } from '../src/chain/source';
@@ -28,31 +29,35 @@ function scenario(steps: Step[], options: { corruptAt?: number; saveFails?: () =
 		if (tx) transactionReads += 1;
 		return tx ? ok(tx) : missing();
 	};
+	// Saved as a file would be: a copy, so changing what was saved changes only the next start.
 	let saved: DirectoryState = emptyState();
 	const lines: string[] = [];
-	const directory = createV6Directory({
+	const start = () => createV6Directory({
 		source: createChainSource({ explorer: 'explorer', fetchImpl }),
 		registryNftId: REGISTRY_NFT,
 		registrarTree: REGISTRAR_TREE,
 		recordTree: RECORD_TREE,
-		load: async () => saved,
+		load: async () => structuredClone(saved),
 		save: async (state) => {
 			if (options.saveFails?.()) throw new Error('read-only file system');
-			saved = state;
+			saved = structuredClone(state);
 		},
 		log: (line) => lines.push(line),
 		now: options.now
 	});
-	return {
-		directory,
+	const result = {
+		directory: start(),
+		/** Starts the process again: the next sync reads the saved copy. */
+		restart: () => { result.directory = start(); return result.directory; },
 		lines,
 		getSaved: () => saved,
 		setSaved: (state: DirectoryState) => { saved = state; },
 		registryLookups: () => registryLookups,
 		transactionReads: () => transactionReads,
 		/** Replaces the chain's history (for example, with one more registration). */
-		grow: (next: Step[], change: { corruptAt?: number } = {}) => { history = registrarHistory(next, change); }
+		grow: (next: Step[], change: { corruptAt?: number; forkAt?: number } = {}) => { history = registrarHistory(next, change); }
 	};
+	return result;
 }
 const ops = (state: DirectoryState) => state.operations.map((operation) => `${operation.op} ${operation.name}`);
 
@@ -89,11 +94,11 @@ describe('V6 directory', () => {
 	});
 
 	it('rebuilds a tampered cache instead of trusting it', async () => {
-		const { directory, getSaved } = scenario([{ name: 'taken.erg', nft: TAKEN }, { name: 'alive.erg', nft: ALIVE }]);
-		await directory.sync();
-		const saved = getSaved();
+		const run = scenario([{ name: 'taken.erg', nft: TAKEN }, { name: 'alive.erg', nft: ALIVE }]);
+		await run.directory.sync();
+		const saved = run.getSaved();
 		saved.operations[1] = { ...saved.operations[1], value: TAKEN };
-		const { state } = await directory.sync();
+		const { state } = await run.restart().sync();
 		expect(state.operations[1].value).toBe(ALIVE);
 	});
 
@@ -107,10 +112,10 @@ describe('V6 directory', () => {
 			// Not operations at all.
 			(state: DirectoryState) => ({ ...state, operations: [null, 7] as unknown as Operation[] })
 		]) {
-			const { directory, getSaved, setSaved, lines } = scenario(steps);
+			const { directory, getSaved, setSaved, lines, restart } = scenario(steps);
 			const { state: first } = await directory.sync();
 			setSaved(broken(getSaved()));
-			const { state } = await directory.sync();
+			const { state } = await restart().sync();
 			expect(state).toEqual(first);
 			expect(getSaved()).toEqual(first);
 			expect(lines).toHaveLength(1);
@@ -120,12 +125,12 @@ describe('V6 directory', () => {
 
 	it('drops a saved copy that does not lead to the live registrar, once', async () => {
 		const first: Step[] = [{ name: 'taken.erg', nft: TAKEN }];
-		const { directory, getSaved, setSaved, grow, lines } = scenario(first);
+		const { directory, getSaved, setSaved, grow, lines, restart } = scenario(first);
 		await directory.sync();
 		// An older tip whose operations were changed: the new registration lands on the wrong tree.
 		setSaved({ ...getSaved(), operations: [{ ...getSaved().operations[0], value: AGAIN }] });
 		grow([...first, { name: 'alive.erg', nft: ALIVE }]);
-		const { state } = await directory.sync();
+		const { state } = await restart().sync();
 		expect(ops(state)).toEqual(['Insert taken.erg', 'Insert alive.erg']);
 		expect(state.operations[0].value).toBe(TAKEN);
 		expect(lines).toHaveLength(1);
@@ -217,18 +222,19 @@ describe('V6 directory', () => {
 	it('reads the whole history again at once after a sync that worked', async () => {
 		let clock = 1_000_000;
 		const first: Step[] = [{ name: 'taken.erg', nft: TAKEN }];
-		const { directory, grow, getSaved, setSaved, transactionReads, lines } = scenario(first, { now: () => clock });
+		const steps: Step[] = [...first, { name: 'alive.erg', nft: ALIVE }];
+		const { directory, grow, transactionReads, lines } = scenario(first, { now: () => clock });
 		await directory.sync();
-		grow([...first, { name: 'alive.erg', nft: ALIVE }], { corruptAt: 1 });
+		grow(steps, { corruptAt: 1 });
 		await expect(directory.sync()).rejects.toThrow('diverges');
-		grow([...first, { name: 'alive.erg', nft: ALIVE }]);
+		grow(steps);
 		await directory.sync();
-		// A saved copy that went bad later is dropped at once, without waiting.
+		// A new registration that does not match, soon after: the whole history is read again at once, without waiting.
 		clock += 10_000;
-		setSaved({ ...getSaved(), operations: [getSaved().operations[0], getSaved().operations[0]] });
+		grow([...steps, { name: 'again.erg', nft: AGAIN }], { corruptAt: 2 });
 		const before = transactionReads();
-		expect(ops((await directory.sync()).state)).toEqual(['Insert taken.erg', 'Insert alive.erg']);
-		expect(transactionReads() - before).toBe(3);
+		await expect(directory.sync()).rejects.toThrow('diverges');
+		expect(transactionReads() - before).toBe(1 + 4);
 		expect(lines).toHaveLength(2);
 	});
 
@@ -302,6 +308,63 @@ describe('V6 directory', () => {
 		// A call after the burst still syncs again, so it sees anything newer.
 		await directory.sync();
 		expect(registryLookups()).toBe(2);
+	});
+});
+
+describe('V6 directory tree in memory', () => {
+	const many = (count: number, from = 0): Step[] => Array.from({ length: count }, (_, n) => ({ name: `m${from + n}.erg`, nft: (10_000 + from + n).toString(16).padStart(64, '0') }));
+	const digestOf = (tip: { additionalRegisters: Record<string, { serializedValue: string }> }) => Uint8Array.from(Buffer.from(tip.additionalRegisters.R5.serializedValue.slice(2, 68), 'hex'));
+
+	it('keeps the tree at the same registrar box, and applies only new registrations to it', async () => {
+		const steps = many(3000);
+		const run = scenario(steps);
+		const first = await run.directory.sync();
+		expect(first.tree).toBeDefined();
+		// The same box: the same state and tree, nothing replayed.
+		const same = await run.directory.sync();
+		expect([same.state, same.tree]).toEqual([first.state, first.tree]);
+		expect(same.tree).toBe(first.tree);
+		// One more registration, against a cold start over the same history, in the same run.
+		run.grow([...steps, { name: 'alive.erg', nft: ALIVE }]);
+		let started = performance.now();
+		const next = await run.directory.sync();
+		const incremental = performance.now() - started;
+		expect(ops(next.state).at(-1)).toBe('Insert alive.erg');
+		started = performance.now();
+		const cold = await run.restart().sync();
+		const full = performance.now() - started;
+		expect(cold.state).toEqual(next.state);
+		expect(incremental).toBeLessThan(full / 5);
+	}, 30_000);
+
+	it('proves lookups from the synced tree, against the registrar box it was checked with', async () => {
+		const steps: Step[] = [{ name: 'taken.erg', nft: TAKEN }, { name: 'alive.erg', nft: ALIVE }, { name: 'taken.erg', nft: AGAIN }];
+		const { directory } = scenario(steps);
+		const { state, tip, tree } = await directory.sync();
+		const prove = lookupProver(tree);
+		const reference = lookupProver(state.operations);
+		for (const [name, value] of [['taken.erg', AGAIN], ['alive.erg', ALIVE], ['nobody.erg', undefined]] as const) {
+			const proof = prove(name)!;
+			expect(proof).toBe(reference(name));
+			const answer = verifyAvlLookup(digestOf(tip as never), Uint8Array.from(Buffer.from(proof, 'hex')), { keyLength: 32, valueLengthOpt: 32 }, Uint8Array.from(Buffer.from(nameKey(name), 'hex')));
+			expect(answer?.value ? Buffer.from(answer.value).toString('hex') : answer?.value).toBe(value ?? null);
+		}
+	});
+
+	it('builds the tree again from genesis after a reorganisation, then goes on from it', async () => {
+		const shared: Step[] = [{ name: 'taken.erg', nft: TAKEN }];
+		const run = scenario([...shared, { name: 'alive.erg', nft: ALIVE }]);
+		const before = await run.directory.sync();
+		// The block with alive.erg's registration is replaced by one with another registration.
+		run.grow([...shared, { name: 'again.erg', nft: AGAIN }], { forkAt: 1 });
+		const after = await run.directory.sync();
+		expect(after.tip.boxId).not.toBe(before.tip.boxId);
+		expect(ops(after.state)).toEqual(['Insert taken.erg', 'Insert again.erg']);
+		expect(lookupProver(after.tree)('alive.erg')).toBe(lookupProver(after.state.operations)('alive.erg'));
+		run.grow([...shared, { name: 'again.erg', nft: AGAIN }, { name: 'alive.erg', nft: ALIVE }], { forkAt: 1 });
+		const reads = run.transactionReads();
+		expect(ops((await run.directory.sync()).state)).toEqual(['Insert taken.erg', 'Insert again.erg', 'Insert alive.erg']);
+		expect(run.transactionReads() - reads).toBe(1);
 	});
 });
 

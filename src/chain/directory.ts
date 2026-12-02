@@ -4,8 +4,11 @@
  * reports. Each registration is replayed in chain order (Insert for a new
  * name, Update for a released one), and the resulting AVL digest is checked
  * against the registrar box that transaction created. Holds no keys.
+ *
+ * The tree is built once (from the saved copy at start, or from the chain)
+ * and kept in memory; each later sync applies only the new registrations.
  */
-import { BatchAVLProver } from '@ergots/avltree';
+import { BatchAVLProver, type AvlNode } from '@ergots/avltree';
 import { blake2b } from '@noble/hashes/blake2b';
 import { SConstant } from '@fleet-sdk/serializer';
 import type { Box, ChainSource, Register } from './source';
@@ -38,31 +41,56 @@ export function directoryOf(state: DirectoryState) {
 	return directory;
 }
 
-/** A prover holding the directory after these operations, as the registrar's tree. */
+/**
+ * The registry tree after some operations: its root node and height. Tree
+ * nodes never change once built (an operation builds new ones along its
+ * path), so a tree is shared, never copied, and stays as it is while newer
+ * trees grow from it.
+ */
+export type RegistryTree = { root: AvlNode; height: number };
+
+/** A prover over `tree`, at the start of a proof cycle. Costs nothing: the tree is shared. */
+function proverAt(tree: RegistryTree) {
+	const prover = new BatchAVLProver(32, 32);
+	prover.restoreRoot(tree.root, tree.height);
+	return prover;
+}
+const treeOf = (prover: BatchAVLProver): RegistryTree => ({ root: prover.root, height: prover.height });
+/** Starts a new proof cycle without making a proof, so the prover's record of visited nodes does not grow. */
+const restart = (prover: BatchAVLProver) => prover.restoreRoot(prover.root, prover.height);
+
+/**
+ * A prover holding the directory after these operations, as the registrar's
+ * tree. No proof is made per operation (that would be most of the cost); the
+ * proof cycle is restarted every 1024 operations and at the end instead.
+ */
 export function replay(operations: Operation[]) {
 	const prover = new BatchAVLProver(32, 32);
-	for (const operation of operations) {
+	operations.forEach((operation, n) => {
 		const result = prover.performOneOperation({ tag: operation.op, key: bytes(operation.key), value: bytes(operation.value) });
 		if (!result.success) throw new Error(`V6 operation cannot be replayed: ${operation.op} ${operation.name}`);
-		prover.generateProof();
-	}
+		if (n % 1024 === 1023) restart(prover);
+	});
+	restart(prover);
 	return prover;
 }
 
 /**
- * Lookup proofs against the tree these operations build: the R5 digest of the
- * registrar box they were checked against. Returns (name) => proof hex, also
- * for a name not in the tree (the proof then shows it is absent), or null if
- * the prover fails. The tree is built on the first call. A wallet checks a
- * resolver answer with it instead of trusting the server.
+ * Lookup proofs against a registry tree: the R5 digest of the registrar box
+ * it was checked against. Takes the tree itself (from a directory sync, at no
+ * cost) or the operations that build it (replayed on the first call). Returns
+ * (name) => proof hex, also for a name not in the tree (the proof then shows
+ * it is absent), or null if the prover fails. A wallet checks a resolver
+ * answer with it instead of trusting the server.
  */
-export function lookupProver(operations: Operation[]) {
+export function lookupProver(from: Operation[] | RegistryTree) {
+	const build = () => (Array.isArray(from) ? replay(from) : proverAt(from));
 	let prover: BatchAVLProver | null = null;
 	return (name: string): string | null => {
-		prover ??= replay(operations);
-		// A lookup leaves the tree as it is, so it runs on the tree itself: replay
-		// ends every operation with a proof, so this proof covers the lookup alone.
-		// (generateProofForOperations copies the whole tree on every call.)
+		prover ??= build();
+		// A lookup leaves the tree as it is, so it runs on the tree itself: the
+		// prover starts a proof cycle and each proof ends one, so this proof covers
+		// the lookup alone. (generateProofForOperations copies the whole tree on every call.)
 		try {
 			const result = prover.performOneOperation({ tag: 'Lookup', key: bytes(nameKey(name)) });
 			const proof = prover.generateProof();
@@ -99,7 +127,9 @@ export type DirectoryConfig = {
  */
 export const FULL_READ_RETRY_MS = 600_000;
 
-export type DirectorySync = { state: DirectoryState; tip: Box };
+/** `tree`: the registry tree of `state`, checked against `tip`'s R5. */
+export type DirectorySync = { state: DirectoryState; tip: Box; tree: RegistryTree };
+type Synced = { state: DirectoryState; tree: RegistryTree };
 
 /** The saved directory cannot be replayed or does not rebuild the live tree. */
 class CacheMismatch extends Error {}
@@ -143,30 +173,46 @@ export function createV6Directory(config: DirectoryConfig) {
 		return run;
 	};
 
-	// While saving fails, the state lives here; otherwise every sync would walk the whole history again.
-	let unsaved: DirectoryState | null = null;
+	// The last sync that worked in this process, with its tree. Each sync goes on
+	// from it, and the directory never goes back from it. The saved copy is read
+	// only while there is none (at start).
+	let synced: Synced | null = null;
+	// The last save failed: save again at the next sync.
+	let savePending = false;
 	// When reading the whole history again last failed on a digest.
 	let fullReadFailedAt = -Infinity;
 	// A sync that had to read the whole history and failed on a digest: the box it read up to.
 	let wholeReadFailed: { tipBoxId: string; at: number; error: Error } | null = null;
-	// The state of the last sync that worked in this process: the directory never goes back from it.
-	let synced: DirectoryState | null = null;
+
+	/** Where a sync starts: the synced state in memory, else the saved copy, whose tree is built when it is used. */
+	async function startingPoint(): Promise<{ state: DirectoryState; tree: RegistryTree | null }> {
+		if (synced) return synced;
+		const loaded = await config.load();
+		const state = loaded?.version === STATE_VERSION && Array.isArray(loaded.operations) && typeof loaded.tipBoxId === 'string' ? loaded : emptyState();
+		return { state, tree: null };
+	}
 
 	/**
-	 * The operations up to `tip`, continuing from `saved` where it is an ancestor.
-	 * `fromGenesis`: `saved` was not an ancestor, so the history was read from the start.
+	 * The operations up to `tip`, continuing from `base` where it is an ancestor:
+	 * only the new registrations are applied to its tree, each checked against
+	 * the digest of the registrar box it created. `fromGenesis`: `base` was not an
+	 * ancestor, so the history was read and the tree built from the start.
 	 */
-	async function rebuild(saved: DirectoryState, tip: Box): Promise<{ state: DirectoryState; fromGenesis: boolean }> {
+	async function rebuild(base: { state: DirectoryState; tree: RegistryTree | null }, tip: Box): Promise<Synced & { fromGenesis: boolean }> {
 		const live = String(register(tip, 5)).toLowerCase();
-		let prover: BatchAVLProver;
-		try {
-			prover = replay(saved.operations);
-		} catch (error) {
-			throw new CacheMismatch((error as Error).message);
+		const saved = base.state;
+		let tree = base.tree;
+		if (!tree) {
+			try {
+				tree = treeOf(replay(saved.operations));
+			} catch (error) {
+				throw new CacheMismatch((error as Error).message);
+			}
 		}
 		if (tip.boxId === saved.tipBoxId) {
-			// Never trust the cache alone: it must still rebuild the live tree.
-			if (treeConstant(prover.digest()) === live) return { state: saved, fromGenesis: false };
+			// Never trust a saved copy alone: its tree must be the live one. (For the
+			// tree in memory this is one comparison: nothing is replayed.)
+			if (treeConstant(proverAt(tree).digest()) === live) return { state: saved, tree, fromGenesis: false };
 			throw new CacheMismatch('it does not rebuild the live registrar');
 		}
 
@@ -202,19 +248,28 @@ export function createV6Directory(config: DirectoryConfig) {
 		// different registry) means the cache is stale: rebuild from genesis.
 		const mismatch = (message: string) => Object.assign(new DigestMismatch(message), { whole: reachedGenesis });
 		const operations: Operation[] = reachedGenesis ? [] : [...saved.operations];
-		if (reachedGenesis) prover = replay([]);
+		// A new prover over the base tree: the base stays as it was if this fails.
+		const prover = reachedGenesis ? new BatchAVLProver(32, 32) : proverAt(tree);
 		const known = new Set(operations.map((operation) => operation.name));
-		for (const entry of found.reverse()) {
+		found.reverse();
+		for (let n = 0; n < found.length; n += 1) {
+			const entry = found[n];
 			const op = known.has(entry.name) ? 'Update' : 'Insert';
 			const result = prover.performOneOperation({ tag: op, key: bytes(entry.key), value: bytes(entry.value) });
 			if (!result.success) throw mismatch(`V6 registration of ${entry.name} cannot be replayed.`);
-			prover.generateProof();
 			if (treeConstant(prover.digest()) !== entry.digest?.toLowerCase()) throw mismatch(`V6 directory digest diverges at ${entry.transactionId}.`);
 			known.add(entry.name);
 			operations.push({ op, name: entry.name, key: entry.key, value: entry.value, transactionId: entry.transactionId });
+			// A long history (a first sync, or one again from genesis): let DNS and API
+			// requests in between, answered from the last snapshot. The prover is this
+			// sync's own, so nothing else sees it half done.
+			if (n % 256 === 255) {
+				restart(prover);
+				await new Promise<void>((resume) => setImmediate(resume));
+			}
 		}
 		if (treeConstant(prover.digest()) !== live) throw mismatch('Rebuilt V6 directory does not match the live registrar.');
-		return { state: { version: STATE_VERSION, tipBoxId: tip.boxId, operations }, fromGenesis: reachedGenesis };
+		return { state: { version: STATE_VERSION, tipBoxId: tip.boxId, operations }, tree: treeOf(prover), fromGenesis: reachedGenesis };
 	}
 
 	/**
@@ -224,22 +279,22 @@ export function createV6Directory(config: DirectoryConfig) {
 	 * that was replaced. Such a box is refused until the chain moves past it.
 	 */
 	function olderThanSynced(next: { state: DirectoryState; fromGenesis: boolean }) {
-		if (!synced || !next.fromGenesis || next.state.tipBoxId === synced.tipBoxId) return false;
-		const done = synced.operations;
+		if (!synced || !next.fromGenesis || next.state.tipBoxId === synced.state.tipBoxId) return false;
+		const done = synced.state.operations;
 		return next.state.operations.length <= done.length && next.state.operations.every((operation, n) => operation.name === done[n].name && operation.value === done[n].value && operation.transactionId === done[n].transactionId);
 	}
 
 	async function syncUnlocked(): Promise<DirectorySync> {
-		const loaded = unsaved ?? (await config.load());
-		const saved = loaded?.version === STATE_VERSION && Array.isArray(loaded.operations) && typeof loaded.tipBoxId === 'string' ? loaded : emptyState();
+		const base = await startingPoint();
+		const saved = base.state;
 		const tip = await liveRegistry();
 		// The last sync at this same registrar box read the whole history and failed
 		// on a digest: wait for a new box, or for FULL_READ_RETRY_MS, before reading
 		// it all again.
 		if (wholeReadFailed?.tipBoxId === tip.boxId && now() - wholeReadFailed.at < FULL_READ_RETRY_MS) throw wholeReadFailed.error;
-		let next: { state: DirectoryState; fromGenesis: boolean };
+		let next: Synced & { fromGenesis: boolean };
 		try {
-			next = await rebuild(saved, tip);
+			next = await rebuild(base, tip);
 		} catch (error) {
 			if (error instanceof DigestMismatch && error.whole) {
 				// That read went back to genesis, as a read from the start would (no saved
@@ -249,17 +304,17 @@ export function createV6Directory(config: DirectoryConfig) {
 				fullReadFailedAt = now();
 				throw error;
 			}
-			// A saved copy that cannot be replayed, or does not lead to the live
-			// tree, is dropped once and the history read again from the start. If
-			// that fails on a digest too, the source does not agree with itself:
-			// the next syncs start from the saved copy again, and the whole history
-			// is read again only after FULL_READ_RETRY_MS, not at every poll.
+			// A saved copy (or synced state) that cannot be replayed, or does not lead
+			// to the live tree, is dropped once and the history read again from the
+			// start. If that fails on a digest too, the source does not agree with
+			// itself: the next syncs start from the same copy again, and the whole
+			// history is read again only after FULL_READ_RETRY_MS, not at every poll.
 			const fromCache = saved.tipBoxId !== '' || saved.operations.length > 0;
 			if (!fromCache || !(error instanceof CacheMismatch || error instanceof DigestMismatch)) throw error;
 			if (now() - fullReadFailedAt < FULL_READ_RETRY_MS) throw error;
 			log(`V6 directory: the saved copy cannot be used (${error.message}); reading the registrar history again.`);
 			try {
-				next = await rebuild(emptyState(), tip);
+				next = await rebuild({ state: emptyState(), tree: null }, tip);
 			} catch (fullError) {
 				if (fullError instanceof DigestMismatch) fullReadFailedAt = now();
 				throw fullError;
@@ -267,20 +322,20 @@ export function createV6Directory(config: DirectoryConfig) {
 		}
 		fullReadFailedAt = -Infinity;
 		wholeReadFailed = null;
-		if (olderThanSynced(next)) throw new Error(`The V6 registrar box ${tip.boxId} is older than the one already synced (${synced!.tipBoxId}).`);
-		const state = next.state;
-		synced = state;
-		if (state === saved && !unsaved) return { state, tip };
+		if (olderThanSynced(next)) throw new Error(`The V6 registrar box ${tip.boxId} is older than the one already synced (${synced!.state.tipBoxId}).`);
+		const { state, tree } = next;
+		synced = { state, tree };
+		if (state === saved && !savePending) return { state, tip, tree };
 		try {
 			await config.save(state);
-			if (unsaved) log('V6 directory: saved again.');
-			unsaved = null;
+			if (savePending) log('V6 directory: saved again.');
+			savePending = false;
 		} catch (error) {
 			// The cache only saves time at the next start: keep serving from memory.
-			if (!unsaved) log(`V6 directory: cannot save the cache (${(error as Error).message}); keeping it in memory.`);
-			unsaved = state;
+			if (!savePending) log(`V6 directory: cannot save the cache (${(error as Error).message}); keeping it in memory.`);
+			savePending = true;
 		}
-		return { state, tip };
+		return { state, tip, tree };
 	}
 
 	// Callers that arrive while a sync waits in the queue share it: at most one sync runs and one

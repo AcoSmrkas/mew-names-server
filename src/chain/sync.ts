@@ -9,7 +9,7 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { MAINNET_REGISTRY_NFT_ID, MAX_EXPIRY_AHEAD, RECORD_TREE, REGISTRAR_TREE, RELEASE_GRACE_BLOCKS } from '../config';
-import { createV6Directory, directoryOf, emptyState, lookupProver, type DirectoryState } from './directory';
+import { createV6Directory, directoryOf, emptyState, lookupProver, type DirectoryState, type RegistryTree } from './directory';
 import { createNameIndex, type IndexConfig } from './nameIndex';
 import type { ChainSource } from './source';
 
@@ -66,6 +66,8 @@ export function createNameSync(options: NameSyncOptions) {
 		log: options.log
 	});
 	const proofs = options.lookupProofs ?? true;
+	let last: { state: DirectoryState; names: Map<string, { tokenId: string }> } | null = null;
+	let prover: { tree: RegistryTree; lookupProof: (name: string) => string | null } | null = null;
 
 	const index = createNameIndex({
 		source: options.source,
@@ -81,10 +83,12 @@ export function createNameSync(options: NameSyncOptions) {
 		maxIndexLagBlocks: options.maxIndexLagBlocks,
 		now: options.now,
 		async directory() {
-			const { state, tip } = await directory.sync();
-			const names = new Map([...directoryOf(state)].map(([name, operation]) => [name, { tokenId: operation.value }]));
-			// sync() checked these operations against the tip box's R5, so proofs are against that box.
-			return { registrarBoxId: tip.boxId, names, ...(proofs ? { lookupProof: lookupProver(state.operations) } : {}) };
+			const { state, tip, tree } = await directory.sync();
+			// Built again only when the directory changed.
+			if (last?.state !== state) last = { state, names: new Map([...directoryOf(state)].map(([name, operation]) => [name, { tokenId: operation.value }])) };
+			if (proofs && prover?.tree !== tree) prover = { tree, lookupProof: lookupProver(tree) };
+			// sync() checked this tree against the tip box's R5, so proofs are against that box.
+			return { registrarBoxId: tip.boxId, names: last.names, ...(proofs ? { lookupProof: prover!.lookupProof } : {}) };
 		}
 	});
 

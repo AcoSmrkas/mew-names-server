@@ -1,0 +1,223 @@
+/**
+ * The V6 directory: every issued name and the NFT id of its record, rebuilt
+ * from the registrar's own transaction history, never from what anyone
+ * reports. Each registration is replayed in chain order (Insert for a new
+ * name, Update for a released one), and the resulting AVL digest is checked
+ * against the registrar box that transaction created. Holds no keys.
+ */
+import { BatchAVLProver } from '@ergots/avltree';
+import { blake2b } from '@noble/hashes/blake2b';
+import { SConstant } from '@fleet-sdk/serializer';
+import type { Box, ChainSource, Register } from './source';
+
+export const STATE_VERSION = 1;
+
+export type Operation = { op: 'Insert' | 'Update'; name: string; key: string; value: string; transactionId: string };
+export type DirectoryState = { version: number; tipBoxId: string; operations: Operation[] };
+
+const encoder = new TextEncoder();
+const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+const bytes = (value: string) => Uint8Array.from(Buffer.from(value, 'hex'));
+/** V6 registry tree constant: insert and update allowed (flags 0x03), 32-byte keys and values. */
+export const treeConstant = (digest: Uint8Array) => `64${hex(digest)}03200120`;
+/** The registry key of a name: blake2b256 of its UTF-8 bytes. */
+export const nameKey = (name: string) => hex(blake2b(encoder.encode(name), { dkLen: 32 }));
+
+export const register = (box: Partial<Box> | undefined, index: number): string | undefined => {
+	const value: Register | undefined = box?.additionalRegisters?.[`R${index}`];
+	return typeof value === 'string' ? value : value?.serializedValue;
+};
+const decodeString = (serialized: string | undefined) => new TextDecoder().decode(SConstant.from<Uint8Array>(bytes(String(serialized))).data);
+
+export const emptyState = (): DirectoryState => ({ version: STATE_VERSION, tipBoxId: '', operations: [] });
+
+/** The current directory: the newest operation per name wins. */
+export function directoryOf(state: DirectoryState) {
+	const directory = new Map<string, Operation>();
+	for (const operation of state.operations) directory.set(operation.name, operation);
+	return directory;
+}
+
+/** A prover holding the directory after these operations, as the registrar's tree. */
+export function replay(operations: Operation[]) {
+	const prover = new BatchAVLProver(32, 32);
+	for (const operation of operations) {
+		const result = prover.performOneOperation({ tag: operation.op, key: bytes(operation.key), value: bytes(operation.value) });
+		if (!result.success) throw new Error(`V6 operation cannot be replayed: ${operation.op} ${operation.name}`);
+		prover.generateProof();
+	}
+	return prover;
+}
+
+/**
+ * Lookup proofs against the tree these operations build: the R5 digest of the
+ * registrar box they were checked against. Returns (name) => proof hex, also
+ * for a name not in the tree (the proof then shows it is absent), or null if
+ * the prover fails. The tree is built on the first call. A wallet checks a
+ * resolver answer with it instead of trusting the server.
+ */
+export function lookupProver(operations: Operation[]) {
+	let prover: BatchAVLProver | null = null;
+	return (name: string): string | null => {
+		prover ??= replay(operations);
+		// A lookup leaves the tree as it is, so it runs on the tree itself: replay
+		// ends every operation with a proof, so this proof covers the lookup alone.
+		// (generateProofForOperations copies the whole tree on every call.)
+		try {
+			const result = prover.performOneOperation({ tag: 'Lookup', key: bytes(nameKey(name)) });
+			const proof = prover.generateProof();
+			return result.success ? hex(proof) : null;
+		} catch {
+			prover = null;
+			return null;
+		}
+	};
+}
+
+export type DirectoryConfig = {
+	source: Pick<ChainSource, 'unspentByTokenId' | 'transaction'>;
+	/** V6 registry NFT id. */
+	registryNftId: string;
+	/** Registrar V6 ErgoTree. */
+	registrarTree: string;
+	/** Name Record V3 ErgoTree. */
+	recordTree: string;
+	/** Loads saved state (or emptyState()). */
+	load: () => Promise<DirectoryState | null | undefined>;
+	save: (state: DirectoryState) => Promise<void>;
+	log?: (line: string) => void;
+};
+
+export type DirectorySync = { state: DirectoryState; tip: Box };
+
+/** The saved directory cannot be replayed or does not rebuild the live tree. */
+class CacheMismatch extends Error {}
+/** Registrations from the chain do not rebuild the digests the registrar boxes hold. */
+class DigestMismatch extends Error {}
+
+export function createV6Directory(config: DirectoryConfig) {
+	const { source } = config;
+	const log = config.log ?? console.log;
+	const holdsRegistry = (box: Partial<Box> | undefined) => Boolean(box?.assets?.some((asset) => asset.tokenId === config.registryNftId));
+
+	async function liveRegistry() {
+		const boxes = await source.unspentByTokenId(config.registryNftId);
+		const box = boxes.find((candidate) => candidate.ergoTree === config.registrarTree && register(candidate, 5));
+		if (!box) throw new Error('The pinned V6 registrar singleton is not currently unspent.');
+		return box;
+	}
+
+	// Syncs run one at a time so they never interleave state writes.
+	let queue: Promise<unknown> = Promise.resolve();
+	const exclusive = <T>(task: () => Promise<T>) => {
+		const run = queue.then(task, task);
+		queue = run.catch(() => {});
+		return run;
+	};
+
+	// While saving fails, the state lives here; otherwise every sync would walk the whole history again.
+	let unsaved: DirectoryState | null = null;
+
+	/** The operations up to `tip`, continuing from `saved` where it is an ancestor. */
+	async function rebuild(saved: DirectoryState, tip: Box): Promise<DirectoryState> {
+		const live = String(register(tip, 5)).toLowerCase();
+		let prover: BatchAVLProver;
+		try {
+			prover = replay(saved.operations);
+		} catch (error) {
+			throw new CacheMismatch((error as Error).message);
+		}
+		if (tip.boxId === saved.tipBoxId) {
+			// Never trust the cache alone: it must still rebuild the live tree.
+			if (treeConstant(prover.digest()) === live) return saved;
+			throw new CacheMismatch('it does not rebuild the live registrar');
+		}
+
+		const found: { name: string; key: string; value: string; transactionId: string; digest: string | undefined }[] = [];
+		let boxId = tip.boxId;
+		let transactionId = tip.transactionId;
+		let reachedGenesis = false;
+		while (boxId !== saved.tipBoxId) {
+			if (!transactionId) throw new Error(`No creating transaction for V6 registrar box ${boxId}.`);
+			const transaction = await source.transaction(transactionId);
+			const created = transaction.outputs?.[0];
+			if (created?.boxId !== boxId || !holdsRegistry(created)) throw new Error(`Unexpected V6 registrar transaction ${transactionId}.`);
+			const previous = transaction.inputs?.find(holdsRegistry);
+			if (!previous) {
+				reachedGenesis = true;
+				break;
+			}
+			const record = transaction.outputs?.[1];
+			const mintInput = transaction.inputs?.[0];
+			// Registrations change the tree and create the record at output 1. A
+			// refresh (mode 2) keeps the tree and registers nothing; the digest
+			// checks below still cover it.
+			const treeChanged = !register(previous, 5) || String(register(previous, 5)).toLowerCase() !== String(register(created, 5)).toLowerCase();
+			if (treeChanged && record?.ergoTree === config.recordTree && record.assets?.[0]?.tokenId === mintInput?.boxId) {
+				const name = decodeString(register(record, 7));
+				found.push({ name, key: nameKey(name), value: mintInput.boxId, transactionId, digest: register(created, 5) });
+			}
+			boxId = previous.boxId;
+			transactionId = previous.outputTransactionId;
+		}
+
+		// A saved tip that is not an ancestor of the live box (a reorg, or a
+		// different registry) means the cache is stale: rebuild from genesis.
+		const operations: Operation[] = reachedGenesis ? [] : [...saved.operations];
+		if (reachedGenesis) prover = replay([]);
+		const known = new Set(operations.map((operation) => operation.name));
+		for (const entry of found.reverse()) {
+			const op = known.has(entry.name) ? 'Update' : 'Insert';
+			const result = prover.performOneOperation({ tag: op, key: bytes(entry.key), value: bytes(entry.value) });
+			if (!result.success) throw new DigestMismatch(`V6 registration of ${entry.name} cannot be replayed.`);
+			prover.generateProof();
+			if (treeConstant(prover.digest()) !== entry.digest?.toLowerCase()) throw new DigestMismatch(`V6 directory digest diverges at ${entry.transactionId}.`);
+			known.add(entry.name);
+			operations.push({ op, name: entry.name, key: entry.key, value: entry.value, transactionId: entry.transactionId });
+		}
+		if (treeConstant(prover.digest()) !== live) throw new DigestMismatch('Rebuilt V6 directory does not match the live registrar.');
+		return { version: STATE_VERSION, tipBoxId: tip.boxId, operations };
+	}
+
+	async function syncUnlocked(): Promise<DirectorySync> {
+		const loaded = unsaved ?? (await config.load());
+		const saved = loaded?.version === STATE_VERSION && Array.isArray(loaded.operations) && typeof loaded.tipBoxId === 'string' ? loaded : emptyState();
+		const tip = await liveRegistry();
+		let next: DirectoryState;
+		try {
+			next = await rebuild(saved, tip);
+		} catch (error) {
+			// A saved copy that cannot be replayed, or does not lead to the live
+			// tree, is dropped once and the history read again from the start.
+			const fromCache = saved.tipBoxId !== '' || saved.operations.length > 0;
+			if (!fromCache || !(error instanceof CacheMismatch || error instanceof DigestMismatch)) throw error;
+			log(`V6 directory: the saved copy cannot be used (${error.message}); reading the registrar history again.`);
+			next = await rebuild(emptyState(), tip);
+		}
+		if (next === saved && !unsaved) return { state: next, tip };
+		try {
+			await config.save(next);
+			if (unsaved) log('V6 directory: saved again.');
+			unsaved = null;
+		} catch (error) {
+			// The cache only saves time at the next start: keep serving from memory.
+			if (!unsaved) log(`V6 directory: cannot save the cache (${(error as Error).message}); keeping it in memory.`);
+			unsaved = next;
+		}
+		return { state: next, tip };
+	}
+
+	// Callers that arrive while a sync waits in the queue share it: at most one sync runs and one
+	// waits, however many callers come in. The waiting one starts after every caller asked, so
+	// each still gets a view at least as new as its request.
+	let waiting: Promise<DirectorySync> | null = null;
+	const sync = () =>
+		(waiting ??= exclusive(() => {
+			waiting = null;
+			return syncUnlocked();
+		}));
+
+	return { sync };
+}
+
+export type V6Directory = ReturnType<typeof createV6Directory>;

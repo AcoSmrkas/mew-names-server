@@ -1,0 +1,167 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24, 26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - run: node -p "process.version + ' ada ' + process.versions.ada"
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Start check
+        run: node dist/mew-names-server.mjs --help
+      - name: Exports install check
+        run: scripts/check-exports.sh
+
+  # The image, run the way the compose example runs it. No chain source is
+  # reachable, so both services answer "not ready" (503, SERVFAIL); that is
+  # enough to show they start and listen.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: docker build -t mew-names-server:ci .
+      - name: Compose file is valid
+        run: |
+          cp .env.example .env
+          docker compose -f examples/docker-compose.yml config --quiet
+      - name: Start the container
+        run: |
+          docker volume create mew-names-ci
+          docker run -d --name mew-names \
+            --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            -v mew-names-ci:/data \
+            -e MEW_NAMES_NODE_URL=http://127.0.0.1:9 \
+            -e MEW_NAMES_DNS_NAMESERVERS=ns1.example.com \
+            -e MEW_NAMES_DNS_HOSTMASTER=hostmaster.example.com \
+            -p 127.0.0.1:5300:5300/udp -p 127.0.0.1:5300:5300/tcp -p 127.0.0.1:3032:3032/tcp \
+            mew-names-server:ci
+          for i in $(seq 1 30); do
+            curl -s -o /dev/null http://127.0.0.1:3032/v1/health && break
+            sleep 1
+          done
+          docker logs mew-names
+      - name: Runs as non-root on a read-only root file system
+        run: |
+          test "$(docker exec mew-names id -u)" != 0
+          test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' mew-names)" = true
+          if docker exec mew-names touch /app/written; then echo "The root file system is writable."; exit 1; fi
+          docker exec mew-names sh -c 'touch /data/written && rm /data/written'
+      - name: API answers
+        run: |
+          code=$(curl -s -o health.json -w '%{http_code}' http://127.0.0.1:3032/v1/health)
+          cat health.json; echo
+          test "$code" = 503
+          grep -q '"status":"starting"' health.json
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3032/.well-known/enrs)" = 200
+          test "$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:3032/v1/resolve?name=alice.erg')" = 502
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3032/v1/go)" = 404
+          test "$(curl -s -o /dev/null -w '%{http_code}' --path-as-is http://127.0.0.1:3032//)" = 400
+      - name: DNS answers over UDP and TCP
+        run: |
+          command -v dig || { sudo apt-get update -q && sudo apt-get install -y -q dnsutils; }
+          dig @127.0.0.1 -p 5300 +norec +time=2 +tries=2 erg SOA | tee udp.txt
+          grep -q 'status: SERVFAIL' udp.txt
+          dig @127.0.0.1 -p 5300 +norec +tcp +time=2 +tries=2 erg SOA | tee tcp.txt
+          grep -q 'status: SERVFAIL' tcp.txt
+          # Other zones are refused, even before the first sync.
+          dig @127.0.0.1 -p 5300 +norec +time=2 +tries=2 example.com A | tee other.txt
+          grep -q 'status: REFUSED' other.txt
+      - name: Logs
+        if: always()
+        run: docker logs mew-names || true
+
+  proxies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: nginx -t
+        run: |
+          mkdir -p "$RUNNER_TEMP/le"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+            -subj /CN=names.example.com -keyout "$RUNNER_TEMP/le/privkey.pem" -out "$RUNNER_TEMP/le/fullchain.pem"
+          docker run --rm \
+            -v "$PWD/examples/nginx/mew-names.conf:/etc/nginx/conf.d/default.conf:ro" \
+            -v "$RUNNER_TEMP/le:/etc/letsencrypt/live/names.example.com:ro" \
+            nginx:stable-alpine nginx -t
+      - name: caddy validate
+        run: |
+          docker run --rm -v "$PWD/examples/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+  # The systemd example, installed the way the README says (.env from
+  # .env.example, then the commands under "Running as a service"), on port 53.
+  systemd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run build
+      - name: Make .env from .env.example
+        run: |
+          test -x /usr/bin/node || sudo ln -s "$(command -v node)" /usr/bin/node
+          /usr/bin/node --version
+          cp .env.example .env
+          # As the README says for port 53. No node runs here, so nothing syncs.
+          printf '%s\n' MEW_NAMES_DNS_LISTEN=127.0.0.1 MEW_NAMES_DNS_PORT=53 >> .env
+      - name: Install with the README's commands
+        run: |
+          # The block under "Running as a service", without following the log.
+          awk '/^## Running as a service/ { section = 1 } section && /^```bash/ { block = 1; next } block && /^```/ { exit } block' README.md | grep -v 'journalctl' > install.sh
+          cat install.sh
+          test "$(wc -l < install.sh)" -ge 4
+          sudo bash -e install.sh
+          sudo systemd-analyze verify /etc/systemd/system/mew-names-server.service
+          for i in $(seq 1 30); do
+            curl -s -o /dev/null http://127.0.0.1:3032/v1/health && break
+            sleep 1
+          done
+      - name: Service answers
+        run: |
+          systemctl is-active mew-names-server
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3032/v1/health)" = 503
+          command -v dig || { sudo apt-get update -q && sudo apt-get install -y -q dnsutils; }
+          dig @127.0.0.1 -p 53 +norec +time=2 +tries=2 erg SOA | grep -q 'status: SERVFAIL'
+          dig @127.0.0.1 -p 53 +norec +tcp +time=2 +tries=2 erg SOA | grep -q 'status: SERVFAIL'
+          dig @127.0.0.1 -p 53 +norec +time=2 +tries=2 example.com A | grep -q 'status: REFUSED'
+          user=$(systemctl show -p MainPID --value mew-names-server | xargs -I{} ps -o user= -p {})
+          echo "runs as $user"
+          test "$user" != root
+          sudo test -d /var/lib/private/mew-names-server || sudo test -d /var/lib/mew-names-server
+          # It can keep its cache: the state directory is writable.
+          sudo journalctl -u mew-names-server --no-pager > journal.txt
+          grep -q 'State in /var/lib/mew-names-server\.' journal.txt
+          if grep -q 'Cannot write to the state directory' journal.txt; then exit 1; fi
+      - name: Logs
+        if: always()
+        run: sudo journalctl -u mew-names-server --no-pager || true

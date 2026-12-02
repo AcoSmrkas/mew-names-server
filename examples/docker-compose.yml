@@ -1,0 +1,40 @@
+# Both services in one container. From the repository root:
+#   cp .env.example .env    (then edit it)
+#   docker compose -f examples/docker-compose.yml up -d --build
+services:
+  mew-names:
+    build: ..
+    image: mew-names-server:local
+    restart: unless-stopped
+    env_file: ../.env
+    environment:
+      # Fixed inside the container; the ports below map them to the host.
+      MEW_NAMES_STATE_DIR: /data
+      MEW_NAMES_DNS_LISTEN: 0.0.0.0
+      MEW_NAMES_DNS_PORT: "5300"
+      MEW_NAMES_API_HOST: 0.0.0.0
+      MEW_NAMES_API_PORT: "3032"
+      # With a DNSSEC key (see volumes):
+      # MEW_NAMES_DNS_KEY_FILE: /run/secrets/dns-signing-key.pem
+    ports:
+      # DNS on port 53 of the host, UDP and TCP. If the host's own resolver
+      # already listens on port 53, bind to the public address instead,
+      # e.g. "192.0.2.10:53:5300/udp".
+      - "53:5300/udp"
+      - "53:5300/tcp"
+      # The API for a reverse proxy on the same host.
+      - "127.0.0.1:3032:3032/tcp"
+    # Lets MEW_NAMES_NODE_URL=http://host.docker.internal:9053 reach a node on the host (Linux).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - mew-names-state:/data
+      # The key must be readable by uid 1000 inside the container.
+      # - /path/to/dns-signing-key.pem:/run/secrets/dns-signing-key.pem:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  mew-names-state:

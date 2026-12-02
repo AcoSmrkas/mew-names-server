@@ -1,0 +1,8 @@
+# The resolver API over HTTPS. Caddy gets the certificate by itself.
+# The whole host goes to the API, so the ENRS paths are at the root:
+#   https://names.example.com/.well-known/enrs
+#   https://names.example.com/v1/names/resolve?name=alice.erg
+names.example.com {
+	encode gzip
+	reverse_proxy 127.0.0.1:3032
+}

@@ -6,7 +6,7 @@
 import registrar from '../contracts/ergo-name-registrar-v6.json';
 import record from '../contracts/ergo-name-record-v3.json';
 
-/** NFT held by the one canonical Registrar V6 box on mainnet. */
+/** NFT held by the one canonical Registrar V6 box on mainnet. The registrar's ErgoTree names it. */
 export const MAINNET_REGISTRY_NFT_ID = '741b10bf6847e4272f11326466273ac974fb1d36473ed86e747836e4893a553e';
 
 /** Registrar V6 ErgoTree. */

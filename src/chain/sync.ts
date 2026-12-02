@@ -17,7 +17,7 @@ export type NameSyncOptions = {
 	source: ChainSource;
 	/** Directory cache file; safe to delete, it is rebuilt from chain. Unset: kept in memory only. */
 	stateFile?: string;
-	/** Defaults to the mainnet V6 registry. */
+	/** Defaults to the mainnet V6 registry. Must be the NFT that `registrarTree` names. */
 	registryNftId?: string;
 	registrarTree?: string;
 	recordTree?: string;

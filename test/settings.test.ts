@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MAINNET_REGISTRY_NFT_ID } from '../src/config';
+import { MAINNET_REGISTRY_NFT_ID, REGISTRAR_TREE } from '../src/config';
 import { readSettings } from '../src/settings';
 
 const DNS = { MEW_NAMES_NODE_URL: 'http://127.0.0.1:9053', MEW_NAMES_DNS_NAMESERVERS: 'ns1.example.com,ns2.example.com', MEW_NAMES_DNS_HOSTMASTER: 'hostmaster.example.com' };
@@ -36,9 +36,16 @@ describe('settings', () => {
 		expect(() => readSettings({ ...DNS, MEW_NAMES_DNS_SLIP: '1.5' })).toThrow('MEW_NAMES_DNS_SLIP');
 		expect(() => readSettings({ ...DNS, MEW_NAMES_POLL: '0' })).toThrow('MEW_NAMES_POLL');
 		expect(() => readSettings({ ...DNS, MEW_NAMES_REGISTRY_NFT_ID: 'abc' })).toThrow('64 hex');
+		expect(() => readSettings({ ...DNS, MEW_NAMES_REGISTRY_NFT_ID: '5e'.repeat(32) })).toThrow('Registrar V6 contract names');
 		expect(() => readSettings({ ...DNS, MEW_NAMES_DNS_NAMESERVERS: 'not a host' })).toThrow('not a host name');
 		expect(() => readSettings({ ...DNS, MEW_NAMES_DNS_SIGNED: '1' })).toThrow('MEW_NAMES_DNS_KEY_FILE');
 		expect(() => readSettings({ ...DNS, MEW_NAMES_DNS_STANDBY_KEY_FILE: '/keys/next.pem' })).toThrow('MEW_NAMES_DNS_KEY_FILE');
+	});
+
+	it('takes only the registry NFT that the registrar contract names', () => {
+		// A Coll[Byte] constant of 32 bytes in the registrar's ErgoTree.
+		expect(REGISTRAR_TREE).toContain(`0e20${MAINNET_REGISTRY_NFT_ID}`);
+		expect(readSettings({ ...DNS, MEW_NAMES_REGISTRY_NFT_ID: MAINNET_REGISTRY_NFT_ID.toUpperCase() }).registryNftId).toBe(MAINNET_REGISTRY_NFT_ID);
 	});
 
 	it('accepts the SOA contact as an email address too', () => {

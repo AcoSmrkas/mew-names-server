@@ -84,6 +84,8 @@ export function readSettings(env: Env, args: string[] = []): Settings {
 
 	const registryNftId = (env.MEW_NAMES_REGISTRY_NFT_ID?.trim() || MAINNET_REGISTRY_NFT_ID).toLowerCase();
 	if (!/^[0-9a-f]{64}$/.test(registryNftId)) throw new SettingsError('MEW_NAMES_REGISTRY_NFT_ID must be 64 hex characters.');
+	// The Registrar V6 contract names its registry NFT, so no other id can ever match a registrar box.
+	if (registryNftId !== MAINNET_REGISTRY_NFT_ID) throw new SettingsError(`MEW_NAMES_REGISTRY_NFT_ID must be ${MAINNET_REGISTRY_NFT_ID}, the NFT the Registrar V6 contract names. Leave it unset.`);
 
 	const hostmaster = (env.MEW_NAMES_DNS_HOSTMASTER?.trim() ?? '').toLowerCase().replace('@', '.').replace(/\.$/, '');
 	const dns: Settings['dns'] = {

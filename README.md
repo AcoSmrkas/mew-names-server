@@ -114,7 +114,7 @@ All settings come from environment variables. [.env.example](.env.example) lists
 | `MEW_NAMES_EXPLORER_URL` | none | Explorer API v1, such as `https://api.ergoplatform.com/api/v1`. Leave empty when the node has `extraIndex = true`. |
 | `MEW_NAMES_STATE_DIR` | `state` | Where the registrar cache is kept, relative to the working directory |
 | `MEW_NAMES_POLL` | `10` | Seconds between checks for a new block |
-| `MEW_NAMES_REGISTRY_NFT_ID` | mainnet registry NFT | Only change this for a test network |
+| `MEW_NAMES_REGISTRY_NFT_ID` | mainnet registry NFT | Leave it unset. The registrar contract names this NFT, so the server refuses to start with any other value. |
 
 **Nameserver**
 

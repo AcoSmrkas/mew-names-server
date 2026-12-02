@@ -53,7 +53,7 @@ export function createSigner(pem: string, options: { now?: () => number } = {}):
 		keyTag: keyTag(dnskey),
 		dnskey,
 		now: options.now,
-		sign(data, keep = true) {
+		sign(data, keep = true, budget) {
 			const id = createHash('sha256').update(data).digest('base64');
 			const known = cache.get(id);
 			if (known) {
@@ -61,6 +61,8 @@ export function createSigner(pem: string, options: { now?: () => number } = {}):
 				cache.set(id, known);
 				return known;
 			}
+			// Only a signature that has to be made costs from the budget.
+			if (budget && !budget()) return null;
 			// DNSSEC wants the raw 64-byte r || s form, not DER.
 			const signature = Uint8Array.from(signWith('sha256', data, { key, dsaEncoding: 'ieee-p1363' }));
 			if (!keep) return signature;

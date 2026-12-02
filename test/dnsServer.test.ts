@@ -156,49 +156,64 @@ describe('nameserver limits', () => {
 		}
 	});
 
-	it('keeps one signing budget for UDP and one for TCP, and truncates past each', async () => {
+	it('keeps one signing budget for UDP and one for TCP, charges only new signatures, and truncates past each', async () => {
 		const { index } = world();
 		await index.refresh();
 		const signer = createSigner(generateKeyPem());
-		// One signature a second over each, burst 2.
+		// A network's share is one new signature a second, burst 2, over each transport.
 		const { server, port } = await serve({ view: index.view({ maxStaleMs: 900_000 }), rate: 1000, signRate: 1, signer, log: () => {} });
 		try {
-			for (const id of [1, 2]) expect(truncated(await askUdp(port, query('alice.erg', TYPE.A, id, true)))).toBe(false);
-			expect(truncated(await askUdp(port, query('alice.erg', TYPE.A, 3, true)))).toBe(true);
-			// UDP used up its budget; TCP has its own.
+			// One new signature; asking again is served from the cache and costs nothing.
+			for (let id = 1; id <= 5; id += 1) expect(truncated(await askUdp(port, query('alice.erg', TYPE.A, id, true)))).toBe(false);
+			// A missing name needs the SOA's and its own NSEC's: the second is past the share.
+			expect(truncated(await askUdp(port, query('nx-one.erg', TYPE.A, 6, true)))).toBe(true);
+			expect(truncated(await askUdp(port, query('nx-two.erg', TYPE.A, 7, true)))).toBe(true);
+			// UDP used up its share; TCP has its own budget.
 			const client = tcpClient(port);
-			for (const id of [4, 5]) {
-				const reply = (await client.ask(query('alice.erg', TYPE.A, id, true)))!;
-				expect([truncated(reply), answers(reply)]).toEqual([false, 2]);
+			for (const [id, name] of [[8, 'nx-three.erg'], [9, 'nx-four.erg']] as const) {
+				const reply = (await client.ask(query(name, TYPE.A, id, true)))!;
+				expect([truncated(reply), rcode(reply)]).toEqual([false, RCODE.NOERROR]);
 			}
-			const past = (await client.ask(query('alice.erg', TYPE.A, 6, true)))!;
+			const past = (await client.ask(query('nx-five.erg', TYPE.A, 10, true)))!;
 			expect([truncated(past), answers(past)]).toEqual([true, 0]);
-			// Unsigned answers are not limited by either.
-			expect(answers((await client.ask(query('alice.erg', TYPE.A, 7)))!)).toBe(1);
-			expect(answers(await askUdp(port, query('alice.erg', TYPE.A, 8)))).toBe(1);
+			// Cached signatures and unsigned answers are not limited by either.
+			expect(answers((await client.ask(query('alice.erg', TYPE.A, 11, true)))!)).toBe(2);
+			expect(answers(await askUdp(port, query('alice.erg', TYPE.A, 12, true)))).toBe(2);
+			expect(answers((await client.ask(query('alice.erg', TYPE.A, 13)))!)).toBe(1);
+			expect(answers(await askUdp(port, query('alice.erg', TYPE.A, 14)))).toBe(1);
 			client.socket.destroy();
 		} finally {
 			server.close();
 		}
 	});
 
-	it('still signs over TCP while a UDP flood asks for signed answers', async () => {
+	it('still signs over TCP while a UDP flood asks for new signatures', async () => {
 		const { index } = world();
 		await index.refresh();
 		const signer = createSigner(generateKeyPem());
 		const { server, port } = await serve({ view: index.view({ maxStaleMs: 900_000 }), rate: 100_000, signRate: 10, signer, log: () => {} });
 		const socket = dgram.createSocket('udp4');
-		try {
-			// 200 signed UDP queries at once: past the burst of 20, the answers are truncated.
+		const flood = async (name: (id: number) => string) => {
 			const replies: Buffer[] = [];
-			socket.on('message', (reply) => replies.push(reply));
-			for (let id = 0; id < 200; id += 1) socket.send(query('alice.erg', TYPE.A, id, true), port, '127.0.0.1');
+			const listener = (reply: Buffer) => replies.push(reply);
+			socket.on('message', listener);
+			for (let id = 0; id < 200; id += 1) socket.send(query(name(id), TYPE.A, id, true), port, '127.0.0.1');
 			for (let wait = 0; wait < 40 && replies.length < 200; wait += 1) await new Promise((resolve) => setTimeout(resolve, 50));
-			expect(replies.filter(truncated).length).toBeGreaterThan(150);
+			socket.off('message', listener);
+			return replies;
+		};
+		try {
+			// 200 signed queries for the same name: one signature, then the cache.
+			const same = await flood(() => 'alice.erg');
+			expect(same.length).toBeGreaterThan(150);
+			expect(same.filter(truncated)).toHaveLength(0);
+			// 200 for missing names, each its own signature: past the network's share, truncated.
+			const missing = await flood((id) => `nx-${id}.erg`);
+			expect(missing.filter(truncated).length).toBeGreaterThan(150);
 			// A validating resolver that retries over TCP gets a signed answer.
 			const client = tcpClient(port);
-			const reply = (await client.ask(query('alice.erg', TYPE.A, 500, true)))!;
-			expect([rcode(reply), truncated(reply), answers(reply)]).toEqual([RCODE.NOERROR, false, 2]);
+			const reply = (await client.ask(query('nx-500.erg', TYPE.A, 500, true)))!;
+			expect([rcode(reply), truncated(reply)]).toEqual([RCODE.NOERROR, false]);
 			client.socket.destroy();
 		} finally {
 			socket.close();

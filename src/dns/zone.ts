@@ -63,8 +63,12 @@ export type Signer = {
 	keyTag: number;
 	/** DNSKEY RDATA, served at each zone apex. */
 	dnskey: Uint8Array;
-	/** `cache: false` for data that will not be signed again (denial of random names). */
-	sign(data: Uint8Array, cache?: boolean): Uint8Array;
+	/**
+	 * `cache: false` for data that will not be signed again (denial of random
+	 * names). `budget` is asked only when the signature is not cached; when it
+	 * says no, the result is null.
+	 */
+	sign(data: Uint8Array, cache?: boolean, budget?: () => boolean): Uint8Array | null;
 	/** Clock in milliseconds; tests fix it. */
 	now?: () => number;
 };
@@ -387,8 +391,11 @@ function compareBytes(a: Uint8Array, b: Uint8Array) {
 	return a.length - b.length;
 }
 
+/** Thrown when the signing budget refuses a signature that is not cached. */
+class SignRefused extends Error {}
+
 /** The RRSIG for one RRset (same owner and type), over its canonical form (RFC 4034 section 6). */
-function rrsig(rrset: ResourceRecord[], zone: string, signer: Signer, cache = true): ResourceRecord {
+function rrsig(rrset: ResourceRecord[], zone: string, signer: Signer, cache = true, budget?: () => boolean): ResourceRecord {
 	const { name, type, ttl } = rrset[0];
 	const owner = writeName(name.toLowerCase());
 	const hour = Math.floor((signer.now?.() ?? Date.now()) / 3_600_000) * 3600;
@@ -398,18 +405,19 @@ function rrsig(rrset: ResourceRecord[], zone: string, signer: Signer, cache = tr
 	const head = [...u16(type), signer.algorithm, labels, ...u32(ttl), ...u32(expiration >>> 0), ...u32(inception >>> 0), ...u16(signer.keyTag), ...writeName(zone)];
 	const unique = [...new Map(rrset.map((record) => [record.data.join(','), record.data])).values()].sort(compareBytes);
 	const body = unique.flatMap((data) => [...owner, ...u16(type), ...u16(CLASS_IN), ...u32(ttl), ...u16(data.length), ...data]);
-	const signature = signer.sign(Uint8Array.from([...head, ...body]), cache);
+	const signature = signer.sign(Uint8Array.from([...head, ...body]), cache, budget);
+	if (!signature) throw new SignRefused();
 	return { name, type: TYPE.RRSIG, ttl, data: Uint8Array.from([...head, ...signature]) };
 }
 
 /** Each RRset followed by its RRSIG, in the order the sets first appear. */
-function signSets(records: ResourceRecord[], zone: string, signer: Signer, cache = true): ResourceRecord[] {
+function signSets(records: ResourceRecord[], zone: string, signer: Signer, cache = true, budget?: () => boolean): ResourceRecord[] {
 	const sets = new Map<string, ResourceRecord[]>();
 	for (const record of records) {
 		const key = `${record.name.toLowerCase()} ${record.type}`;
 		sets.set(key, [...(sets.get(key) ?? []), record]);
 	}
-	return [...sets.values()].flatMap((set) => [...set, rrsig(set, zone, signer, cache)]);
+	return [...sets.values()].flatMap((set) => [...set, rrsig(set, zone, signer, cache, budget)]);
 }
 
 /** NSEC type bitmap (RFC 4034 section 4.1.2). */
@@ -458,22 +466,27 @@ const denialNsec = ({ owner, types, missing }: NonNullable<Answer['denial']>) =>
 
 /** Adds signatures and denial records to an answer, for a query with the DO bit. */
 export function signAnswer(answer: Answer, zone: string, signer: Signer): Answer {
-	const answers = signSets(answer.answers, zone, signer);
+	return signWithin(answer, zone, signer);
+}
+
+/** signAnswer, with each signature that is not cached asked of `budget`; throws SignRefused when it says no. */
+function signWithin(answer: Answer, zone: string, signer: Signer, budget?: () => boolean): Answer {
+	const answers = signSets(answer.answers, zone, signer, true, budget);
 	let authority: ResourceRecord[];
 	if (answer.delegation) {
 		// A referral: the NS set belongs to the child and stays unsigned; the DS set
 		// (or proof there is none) is ours.
 		const { owner, ds } = answer.delegation;
 		const proof = ds.length ? ds : [nsec(owner, [TYPE.NS], false)];
-		authority = [...answer.authority, ...signSets(proof, zone, signer)];
+		authority = [...answer.authority, ...signSets(proof, zone, signer, true, budget)];
 	} else {
-		authority = signSets(answer.authority, zone, signer);
+		authority = signSets(answer.authority, zone, signer, true, budget);
 	}
 	let rcode = answer.rcode;
 	if (answer.denial) {
 		const { missing, asAnswer } = answer.denial;
 		// A missing name's NSEC is never asked for again, so its signature is not kept.
-		const proof = signSets([denialNsec(answer.denial)], zone, signer, !missing);
+		const proof = signSets([denialNsec(answer.denial)], zone, signer, !missing, budget);
 		if (missing) rcode = RCODE.NOERROR;
 		// Asked for the NSEC itself: it is the answer (it exists at every name).
 		if (asAnswer) return { ...answer, rcode, answers: proof, authority: [] };
@@ -484,9 +497,9 @@ export function signAnswer(answer: Answer, zone: string, signer: Signer): Answer
 
 /**
  * Parses, resolves and encodes one message; null means send nothing.
- * `canSign` is asked before a signed answer is built; when it says no, the
- * answer is truncated (over UDP the client retries over TCP, which cannot be
- * spoofed). `zones` are the zones served, so other zones are refused even
+ * `canSign` is asked for each signature that has to be made (cached ones are
+ * free); when it says no, the answer is truncated (over UDP the client
+ * retries over TCP, which cannot be spoofed). `zones` are the zones served, so other zones are refused even
  * while there is no zone data.
  */
 export function handleMessage(message: Uint8Array, transport: 'udp' | 'tcp', data: ZoneData | null, canSign?: () => boolean, zones?: string[]): Uint8Array | null {
@@ -513,6 +526,12 @@ export function handleMessage(message: Uint8Array, transport: 'udp' | 'tcp', dat
 		const nsecOnly = data.signer && answer.denial?.asAnswer;
 		return buildResponse(query, nsecOnly ? { ...answer, rcode: RCODE.NOERROR, answers: [denialNsec(answer.denial!)], authority: [] } : answer, transport);
 	}
-	if (canSign && !canSign()) return buildResponse(query, answer, transport, 0);
-	return buildResponse(query, signAnswer(answer, zone, data.signer!), transport);
+	let signed: Answer;
+	try {
+		signed = signWithin(answer, zone, data.signer!, canSign);
+	} catch (error) {
+		if (error instanceof SignRefused) return buildResponse(query, answer, transport, 0);
+		throw error;
+	}
+	return buildResponse(query, signed, transport);
 }

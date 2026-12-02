@@ -2,10 +2,11 @@
  * Per-client limits for the nameserver.
  *
  * UDP answers can be spoofed toward a victim, so each source network gets a
- * small token bucket: a /24 for IPv4, a /56 for IPv6. TCP clients cannot
- * spoof, so they get more, but one IPv6 site (a /48, which holds 256 /56s) is
- * also limited as a whole, and no one network can take more than a tenth of
- * the signing budget.
+ * small token bucket: a /24 for IPv4, a /56 for IPv6. One IPv6 site (a /48,
+ * which holds 256 /56s) is also limited as a whole, at twice a network's
+ * rate. TCP clients cannot spoof, so they get more, with the same split.
+ * Signatures have a budget for UDP and one for TCP, and no one network (/24,
+ * or /48 for IPv6) can take more than a tenth of either.
  *
  * The buckets are a fixed array. A keyed hash (SipHash-2-4, with a random key
  * per process) picks a network's bucket: there is no table to fill, and
@@ -240,7 +241,21 @@ const view = new DataView(message.buffer);
  * is not an IP address shares one bucket.
  */
 export function slotOf(buckets: Buckets, address: string, scope: 'network' | 'site' = 'network'): number {
+	return slotFor(buckets, parseAddress(address), scope);
+}
+
+/**
+ * The buckets of a client's network and, for IPv6, of its site (-1 for
+ * IPv4), from one parse of the address.
+ */
+export function slotsOf(buckets: Buckets, address: string): [network: number, site: number] {
 	const family = parseAddress(address);
+	const network = slotFor(buckets, family, 'network');
+	return [network, family === 6 ? slotFor(buckets, family, 'site') : -1];
+}
+
+/** The bucket for the address parseAddress read last. */
+function slotFor(buckets: Buckets, family: 0 | 4 | 6, scope: 'network' | 'site'): number {
 	if (family === 4) {
 		view.setUint32(0, 0x04000000);
 		view.setUint32(4, (octets[0] << 16) | (octets[1] << 8) | octets[2]);
@@ -295,22 +310,57 @@ export function tokenBucket(rate: number) {
 	});
 }
 
+/**
+ * Takes a token from the network's bucket and, for IPv6 (`site` not -1), from
+ * the site's at `siteRate`. Both are checked before either is taken, so a
+ * refused query costs nothing. Returns the bucket that refused, or -1.
+ */
+function takeBoth(buckets: Buckets, network: number, site: number, rate: number, siteRate: number, now: number): number {
+	if (!hasToken(buckets, network, rate, now)) return network;
+	if (site >= 0 && !hasToken(buckets, site, siteRate, now)) return site;
+	take(buckets, network, rate, now);
+	if (site >= 0) take(buckets, site, siteRate, now);
+	return -1;
+}
+
+// ------------------------------------------------------------ signing
+
+/**
+ * A signing budget: `signRate` signatures a second for all clients together
+ * (burst 2x), of which one network (/24, or /48 for IPv6) gets at most a
+ * tenth. Returns a function that says whether a signature for this client may
+ * be made now, and takes it; the share and the budget are both checked before
+ * either is taken.
+ */
+export function createSignBudget(signRate: number) {
+	const shares = createBuckets();
+	const all = tokenBucket(signRate);
+	const shareRate = Math.max(1, signRate / 10);
+	return (address: string, now = Date.now()) => {
+		const share = slotOf(shares, address, 'site');
+		if (!hasToken(shares, share, shareRate, now) || !all.available(now)) return false;
+		return take(shares, share, shareRate, now) && all(now);
+	};
+}
+
 // ------------------------------------------------------------ UDP
 
 /**
- * UDP queries per network (`rate` a second, burst 2x). Of the queries over the
- * limit, every `slip`-th gets an empty truncated answer ('slip'), so a resolver
- * whose network is being spoofed still learns to retry over TCP; the others get
- * nothing ('drop'). `slip` 0 drops them all.
+ * UDP queries per network (`rate` a second, burst 2x) and per IPv6 site (/48,
+ * twice that). Of the queries over the limit, every `slip`-th gets an empty
+ * truncated answer ('slip'), so a resolver whose network is being spoofed
+ * still learns to retry over TCP; the others get nothing ('drop'). `slip` 0
+ * drops them all.
  */
 export function createUdpLimiter(rate: number, slip: number) {
 	const buckets = createBuckets();
 	const limited = new Uint32Array(BUCKETS);
 	return (address: string, now = Date.now()): 'answer' | 'slip' | 'drop' => {
-		const slot = slotOf(buckets, address);
-		if (take(buckets, slot, rate, now)) return 'answer';
-		limited[slot] += 1;
-		return slip > 0 && limited[slot] % slip === 0 ? 'slip' : 'drop';
+		const [network, site] = slotsOf(buckets, address);
+		const refused = takeBoth(buckets, network, site, rate, rate * 2, now);
+		if (refused < 0) return 'answer';
+		limited[refused] += 1;
+		return slip > 0 && limited[refused] % slip === 0 ? 'slip' : 'drop';
 	};
 }
 
@@ -324,15 +374,13 @@ export const TCP_MAX_PER_SITE = 16;
 /**
  * TCP limits: connections and queries per client network (/24 or /56: 8, and
  * 5x the UDP rate) and per IPv6 site (/48: 16, and 10x the UDP rate), and
- * signed answers: `signRate` a second for all clients, of which one network
- * (/24, or /48 for IPv6) gets at most a tenth.
+ * new signatures: `signRate` a second for all clients, of which one network
+ * (/24, or /48 for IPv6) gets at most a tenth (see createSignBudget).
  */
 export function createTcpLimits(options: { rate: number; signRate: number }) {
 	const open = new Map<string, number>();
 	const queries = createBuckets();
-	const shares = createBuckets();
-	const signAll = tokenBucket(options.signRate);
-	const shareRate = Math.max(1, options.signRate / 10);
+	const canSign = createSignBudget(options.signRate);
 	const count = (key: string, change: number) => {
 		const next = (open.get(key) ?? 0) + change;
 		if (next > 0) open.set(key, next);
@@ -358,21 +406,14 @@ export function createTcpLimits(options: { rate: number; signRate: number }) {
 		 * Both are checked before either is taken, so a refused query costs nothing.
 		 */
 		query(address: string, now = Date.now()) {
-			const network = slotOf(queries, address);
-			if (!isIpv6Client(address)) return take(queries, network, options.rate * 5, now);
-			const site = slotOf(queries, address, 'site');
-			if (!hasToken(queries, network, options.rate * 5, now) || !hasToken(queries, site, options.rate * 10, now)) return false;
-			return take(queries, network, options.rate * 5, now) && take(queries, site, options.rate * 10, now);
+			const [network, site] = slotsOf(queries, address);
+			return takeBoth(queries, network, site, options.rate * 5, options.rate * 10, now) < 0;
 		},
 		/**
-		 * Whether an answer to this client may be signed: its share and the TCP
-		 * budget are both checked before either is taken.
+		 * Whether a signature for this client may be made over TCP: its share and
+		 * the TCP budget are both checked before either is taken.
 		 */
-		canSign(address: string, now = Date.now()) {
-			const share = slotOf(shares, address, 'site');
-			if (!hasToken(shares, share, shareRate, now) || !signAll.available(now)) return false;
-			return take(shares, share, shareRate, now) && signAll(now);
-		},
+		canSign,
 		/** Connections open now, by network and site (for tests). */
 		get open() {
 			return open.size;

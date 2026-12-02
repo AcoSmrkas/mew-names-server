@@ -1,7 +1,7 @@
 import { createHmac, createSecretKey, randomBytes } from 'node:crypto';
 import net from 'node:net';
 import { describe, expect, it } from 'vitest';
-import { BUCKETS, createBuckets, createTcpLimits, createUdpLimiter, networkOf, siteOf, sipHash24, slotOf, take, TCP_MAX_PER_NETWORK, TCP_MAX_PER_SITE } from '../src/dns/limits';
+import { BUCKETS, createBuckets, createSignBudget, createTcpLimits, createUdpLimiter, networkOf, siteOf, sipHash24, slotOf, take, TCP_MAX_PER_NETWORK, TCP_MAX_PER_SITE } from '../src/dns/limits';
 
 /** The /24 or /56 the slow way, from the fully written address. */
 function referenceNetwork(address: string) {
@@ -157,6 +157,44 @@ describe('UDP slip', () => {
 		expect(Array.from({ length: 100 }, () => off('192.0.2.1', now)).filter((result) => result === 'slip')).toHaveLength(0);
 		const third = createUdpLimiter(20, 3);
 		expect(Array.from({ length: 100 }, () => third('192.0.2.1', now)).filter((result) => result === 'slip')).toHaveLength(20);
+	});
+
+	it('limits UDP queries per IPv6 /48 as well as per /56', () => {
+		const limit = createUdpLimiter(20, 0);
+		const now = Date.now();
+		// 256 /56s in one /48, each sending 40 (its own burst): the /48 answers twice one /56's burst.
+		let answered = 0;
+		for (let net56 = 0; net56 < 256; net56 += 1) {
+			for (let n = 0; n < 40; n += 1) if (limit(`2001:db8:7:${(net56 << 8).toString(16)}::${n + 1}`, now) === 'answer') answered += 1;
+		}
+		expect(answered).toBe(80);
+		// Another /48 is not affected, and its /56 still has its own limit.
+		expect(Array.from({ length: 100 }, () => limit('2001:db8:8:100::1', now)).filter((result) => result === 'answer')).toHaveLength(40);
+		// A /56 refused by its /48 keeps its own tokens.
+		const fresh = createUdpLimiter(20, 0);
+		for (let n = 0; n < 80; n += 1) fresh(`2001:db8:9:${(n << 8).toString(16)}::1`, now);
+		expect(fresh('2001:db8:9:ff00::1', now)).toBe('drop');
+		expect(fresh('2001:db8:9:ff00::1', now + 50)).toBe('answer');
+	});
+});
+
+describe('signing budget', () => {
+	it('gives one network at most a tenth of the budget, and takes nothing when either says no', () => {
+		const budget = createSignBudget(100);
+		const now = Date.now();
+		// One /24 gets a tenth (10 a second, burst 20); one /48 likewise, across its /56s.
+		expect(Array.from({ length: 50 }, (_, n) => budget(`192.0.2.${n}`, now)).filter(Boolean)).toHaveLength(20);
+		let site = 0;
+		for (let net56 = 0; net56 < 256; net56 += 1) if (budget(`2001:db8:b:${(net56 << 8).toString(16)}::1`, now)) site += 1;
+		expect(site).toBe(20);
+		// Other networks share the rest: 200 in all.
+		let others = 0;
+		for (let n = 0; n < 40; n += 1) for (let m = 0; m < 30; m += 1) if (budget(`198.51.${n}.1`, now)) others += 1;
+		expect(others).toBe(160);
+		// With the budget used up, a network's share is not taken.
+		const asking = '203.0.113.1';
+		expect(Array.from({ length: 30 }, () => budget(asking, now)).some(Boolean)).toBe(false);
+		expect(Array.from({ length: 30 }, () => budget(asking, now + 1000)).filter(Boolean)).toHaveLength(20);
 	});
 });
 

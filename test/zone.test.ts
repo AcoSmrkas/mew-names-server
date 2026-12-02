@@ -409,15 +409,21 @@ describe('DNSSEC', () => {
 		expect(reply[reply.length - 6]).toBe(1);
 	});
 
-	it('truncates signed answers past the signing budget, over UDP and TCP alike', () => {
+	it('truncates signed answers past the signing budget, over UDP and TCP alike, and charges only new signatures', () => {
 		const message = query('alice.erg', TYPE.A, { edns: 1232 });
 		message[message.length - 4] = 0x80;
+		// A signer with nothing cached, so each signature has to be made.
+		const data: ZoneData = { ...signed, signer: createSigner(pem, { now: () => NOW }) };
 		const denied = () => false;
-		expect(header(handleMessage(message, 'udp', signed, denied)!)).toMatchObject({ tc: true, an: 0 });
-		expect(header(handleMessage(message, 'tcp', signed, denied)!)).toMatchObject({ tc: true, an: 0 });
-		expect(header(handleMessage(message, 'tcp', signed, () => true)!)).toMatchObject({ tc: false, an: 2 });
+		expect(header(handleMessage(message, 'udp', data, denied)!)).toMatchObject({ tc: true, an: 0 });
+		expect(header(handleMessage(message, 'tcp', data, denied)!)).toMatchObject({ tc: true, an: 0 });
+		let asked = 0;
+		expect(header(handleMessage(message, 'tcp', data, () => (asked += 1, true))!)).toMatchObject({ tc: false, an: 2 });
+		expect(asked).toBe(1);
+		// Now the signature is cached: it costs nothing, even past the budget.
+		expect(header(handleMessage(message, 'udp', data, denied)!)).toMatchObject({ tc: false, an: 2 });
 		// Unsigned answers do not use the budget.
-		expect(header(handleMessage(query('alice.erg', TYPE.A, { edns: 1232 }), 'udp', signed, denied)!)).toMatchObject({ tc: false, an: 1 });
+		expect(header(handleMessage(query('alice.erg', TYPE.A, { edns: 1232 }), 'udp', data, denied)!)).toMatchObject({ tc: false, an: 1 });
 	});
 
 	it('keeps recent signatures, but not those for missing names', () => {

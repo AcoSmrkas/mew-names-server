@@ -12,7 +12,7 @@ import type { NameView } from '../chain/nameIndex';
 import { throttledLogs } from '../log';
 import { webName } from '../names/name';
 import type { WebRecord } from '../names/webRecords';
-import { createTcpLimits, createUdpLimiter, tokenBucket } from './limits';
+import { createSignBudget, createTcpLimits, createUdpLimiter } from './limits';
 import { createTargetCache } from './targets';
 import { handleMessage, outsideTargets, slipResponse, type Signer, type ZoneData } from './zone';
 
@@ -31,11 +31,11 @@ export type DnsServerOptions = {
 	nameservers: string[];
 	/** SOA contact as a domain, e.g. hostmaster.example.com. */
 	hostmaster: string;
-	/** UDP queries per second per client network (/24 or /56), burst 2x; TCP gets 5x per network and 10x per IPv6 /48. */
+	/** UDP queries per second per client network (/24 or /56) and 2x per IPv6 /48, burst 2x; TCP gets 5x and 10x. */
 	rate: number;
 	/** Of the UDP queries over `rate`, every this-many-th gets an empty truncated answer (0: none). Default 2. */
 	slip?: number;
-	/** Signed answers per second for all clients together, burst 2x: this many over UDP and as many again over TCP, where one client network gets at most a tenth. */
+	/** New signatures per second for all clients together, burst 2x: this many over UDP and as many again over TCP; one client network (/24 or /48) gets at most a tenth of each. Cached signatures are free. */
 	signRate: number;
 	signer?: Signer;
 	/** DNSKEY RDATA of keys published but not signing (during a key change). */
@@ -149,12 +149,12 @@ export async function startDnsServer(options: DnsServerOptions) {
 	timers.push(setInterval(() => { current(); void refreshTargets(); }, 30_000));
 
 	const udpLimit = createUdpLimiter(options.rate, options.slip ?? 2);
-	// Each signature is CPU on the one thread that also syncs the chain, so signed
-	// answers have a budget; past it, answers are truncated. UDP and TCP have one
-	// each: a spoofed UDP flood must not use up the answers that validating
-	// resolvers get when they retry over TCP. Over TCP, one network gets at most
-	// a tenth of it.
-	const canSignUdp = tokenBucket(options.signRate);
+	// Each new signature is CPU on the one thread that also syncs the chain, so
+	// signatures that are not cached have a budget; past it, answers are
+	// truncated. UDP and TCP have one each: a spoofed UDP flood must not use up
+	// the answers that validating resolvers get when they retry over TCP. One
+	// network gets at most a tenth of either.
+	const udpSign = createSignBudget(options.signRate);
 	const tcpLimits = createTcpLimits({ rate: options.rate, signRate: options.signRate });
 	for (const timer of timers) timer.unref();
 
@@ -212,7 +212,7 @@ export async function startDnsServer(options: DnsServerOptions) {
 					if (limit === 'drop') return;
 					// Over the limit, every few queries get an empty truncated answer, so a
 					// resolver whose network is being spoofed still retries over TCP.
-					const reply = limit === 'slip' ? slipResponse(message) : handleMessage(message, 'udp', current(), canSignUdp, options.zones);
+					const reply = limit === 'slip' ? slipResponse(message) : handleMessage(message, 'udp', current(), () => udpSign(remote.address), options.zones);
 					if (reply) udp.send(reply, remote.port, remote.address, () => {});
 				} catch (error) {
 					logError('udp', `DNS UDP ${address}: ${(error as Error).message}`);

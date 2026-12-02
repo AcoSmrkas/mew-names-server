@@ -132,8 +132,9 @@ describe('client buckets', () => {
 		expect(answered).toBe(50 * 13);
 		expect([buckets.tokens.length, buckets.at.length]).toEqual([BUCKETS, BUCKETS]);
 		// A network that sends too much is still limited: burst 40, then 20 a second.
+		// (Asked once the flood has stopped: a flooding network can share its bucket.)
 		let through = 0;
-		for (let n = 0; n < 100; n += 1) if (take(buckets, slotOf(buckets, '2001:db8:ff::1'), 20, start + 16_000)) through += 1;
+		for (let n = 0; n < 100; n += 1) if (take(buckets, slotOf(buckets, '2001:db8:ff::1'), 20, start + 18_000)) through += 1;
 		expect(through).toBe(40);
 	});
 });

@@ -75,7 +75,8 @@ export function lookupProver(operations: Operation[]) {
 }
 
 export type DirectoryConfig = {
-	source: Pick<ChainSource, 'unspentByTokenId' | 'transaction'>;
+	/** With `hasNode`, each registrar box the index lists is checked against the node's UTXO set (`isUnspent`). */
+	source: Pick<ChainSource, 'unspentByTokenId' | 'transaction'> & Partial<Pick<ChainSource, 'hasNode' | 'isUnspent'>>;
 	/** V6 registry NFT id. */
 	registryNftId: string;
 	/** Registrar V6 ErgoTree. */
@@ -114,11 +115,24 @@ export function createV6Directory(config: DirectoryConfig) {
 	const now = config.now ?? Date.now;
 	const holdsRegistry = (box: Partial<Box> | undefined) => Boolean(box?.assets?.some((asset) => asset.tokenId === config.registryNftId));
 
+	/**
+	 * The registrar box. A box index can still list a registrar box after it was
+	 * spent (alone, or next to its successor), so with a node only the boxes its
+	 * UTXO set holds count, and exactly one must be left. Without a node, more
+	 * than one listed box fails.
+	 */
 	async function liveRegistry() {
-		const boxes = await source.unspentByTokenId(config.registryNftId);
-		const box = boxes.find((candidate) => candidate.ergoTree === config.registrarTree && register(candidate, 5));
-		if (!box) throw new Error('The pinned V6 registrar singleton is not currently unspent.');
-		return box;
+		const listed = await source.unspentByTokenId(config.registryNftId);
+		const candidates = listed.filter((box) => box?.boxId && box.ergoTree === config.registrarTree && register(box, 5) && holdsRegistry(box));
+		let live = candidates;
+		if (source.hasNode && source.isUnspent) {
+			live = [];
+			for (const box of candidates) if (await source.isUnspent(box.boxId)) live.push(box);
+			if (!live.length && candidates.length) throw new Error('The index lists a spent V6 registrar box; its successor is not indexed yet.');
+		}
+		if (live.length > 1) throw new Error(`${source.hasNode ? 'The node holds' : 'The index lists'} ${live.length} V6 registrar boxes.`);
+		if (!live.length) throw new Error('The pinned V6 registrar singleton is not currently unspent.');
+		return live[0];
 	}
 
 	// Syncs run one at a time so they never interleave state writes.
@@ -135,9 +149,14 @@ export function createV6Directory(config: DirectoryConfig) {
 	let fullReadFailedAt = -Infinity;
 	// A sync that had to read the whole history and failed on a digest: the box it read up to.
 	let wholeReadFailed: { tipBoxId: string; at: number; error: Error } | null = null;
+	// The state of the last sync that worked in this process: the directory never goes back from it.
+	let synced: DirectoryState | null = null;
 
-	/** The operations up to `tip`, continuing from `saved` where it is an ancestor. */
-	async function rebuild(saved: DirectoryState, tip: Box): Promise<DirectoryState> {
+	/**
+	 * The operations up to `tip`, continuing from `saved` where it is an ancestor.
+	 * `fromGenesis`: `saved` was not an ancestor, so the history was read from the start.
+	 */
+	async function rebuild(saved: DirectoryState, tip: Box): Promise<{ state: DirectoryState; fromGenesis: boolean }> {
 		const live = String(register(tip, 5)).toLowerCase();
 		let prover: BatchAVLProver;
 		try {
@@ -147,7 +166,7 @@ export function createV6Directory(config: DirectoryConfig) {
 		}
 		if (tip.boxId === saved.tipBoxId) {
 			// Never trust the cache alone: it must still rebuild the live tree.
-			if (treeConstant(prover.digest()) === live) return saved;
+			if (treeConstant(prover.digest()) === live) return { state: saved, fromGenesis: false };
 			throw new CacheMismatch('it does not rebuild the live registrar');
 		}
 
@@ -195,7 +214,19 @@ export function createV6Directory(config: DirectoryConfig) {
 			operations.push({ op, name: entry.name, key: entry.key, value: entry.value, transactionId: entry.transactionId });
 		}
 		if (treeConstant(prover.digest()) !== live) throw mismatch('Rebuilt V6 directory does not match the live registrar.');
-		return { version: STATE_VERSION, tipBoxId: tip.boxId, operations };
+		return { state: { version: STATE_VERSION, tipBoxId: tip.boxId, operations }, fromGenesis: reachedGenesis };
+	}
+
+	/**
+	 * A history read from the start that is the start of the synced one (or all
+	 * of it) belongs to a registrar box that is not newer than the synced box:
+	 * one the index still lists after it was spent, or the box before a block
+	 * that was replaced. Such a box is refused until the chain moves past it.
+	 */
+	function olderThanSynced(next: { state: DirectoryState; fromGenesis: boolean }) {
+		if (!synced || !next.fromGenesis || next.state.tipBoxId === synced.tipBoxId) return false;
+		const done = synced.operations;
+		return next.state.operations.length <= done.length && next.state.operations.every((operation, n) => operation.name === done[n].name && operation.value === done[n].value && operation.transactionId === done[n].transactionId);
 	}
 
 	async function syncUnlocked(): Promise<DirectorySync> {
@@ -206,7 +237,7 @@ export function createV6Directory(config: DirectoryConfig) {
 		// on a digest: wait for a new box, or for FULL_READ_RETRY_MS, before reading
 		// it all again.
 		if (wholeReadFailed?.tipBoxId === tip.boxId && now() - wholeReadFailed.at < FULL_READ_RETRY_MS) throw wholeReadFailed.error;
-		let next: DirectoryState;
+		let next: { state: DirectoryState; fromGenesis: boolean };
 		try {
 			next = await rebuild(saved, tip);
 		} catch (error) {
@@ -236,17 +267,20 @@ export function createV6Directory(config: DirectoryConfig) {
 		}
 		fullReadFailedAt = -Infinity;
 		wholeReadFailed = null;
-		if (next === saved && !unsaved) return { state: next, tip };
+		if (olderThanSynced(next)) throw new Error(`The V6 registrar box ${tip.boxId} is older than the one already synced (${synced!.tipBoxId}).`);
+		const state = next.state;
+		synced = state;
+		if (state === saved && !unsaved) return { state, tip };
 		try {
-			await config.save(next);
+			await config.save(state);
 			if (unsaved) log('V6 directory: saved again.');
 			unsaved = null;
 		} catch (error) {
 			// The cache only saves time at the next start: keep serving from memory.
 			if (!unsaved) log(`V6 directory: cannot save the cache (${(error as Error).message}); keeping it in memory.`);
-			unsaved = next;
+			unsaved = state;
 		}
-		return { state: next, tip };
+		return { state, tip };
 	}
 
 	// Callers that arrive while a sync waits in the queue share it: at most one sync runs and one

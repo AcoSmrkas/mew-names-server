@@ -305,6 +305,66 @@ describe('V6 directory', () => {
 	});
 });
 
+describe('V6 directory against a stale box index', () => {
+	/** A node + explorer, or an explorer alone, whose index lists `listed` registrar boxes; the node's UTXO set holds only the newest. */
+	function stale(options: { node: boolean }) {
+		const older = registrarHistory([{ name: 'taken.erg', nft: TAKEN }, { refresh: true }]);
+		const newer = registrarHistory([{ name: 'taken.erg', nft: TAKEN }, { refresh: true }, { name: 'alive.erg', nft: ALIVE }]);
+		const before = registrarHistory([{ name: 'taken.erg', nft: TAKEN }]);
+		let history = newer;
+		let listed = [newer.tip];
+		const fetchImpl = async (url: string) => {
+			const utxo = url.match(/^node\/utxo\/byId\/([0-9a-f]{64})$/)?.[1];
+			if (utxo) return utxo === history.tip.boxId ? ok({ boxId: utxo }) : missing();
+			const path = url.slice('explorer'.length);
+			if (path.startsWith(`/boxes/unspent/byTokenId/${REGISTRY_NFT}`)) return ok({ items: listed });
+			const tx = history.transactions[path.replace('/transactions/', '')];
+			return tx ? ok(tx) : missing();
+		};
+		let saved: DirectoryState = emptyState();
+		const saves: DirectoryState[] = [];
+		const directory = createV6Directory({
+			source: createChainSource({ explorer: 'explorer', ...(options.node ? { node: 'node' } : {}), fetchImpl }),
+			registryNftId: REGISTRY_NFT, registrarTree: REGISTRAR_TREE, recordTree: RECORD_TREE,
+			load: async () => saved,
+			save: async (state) => { saved = state; saves.push(state); },
+			log: () => {}
+		});
+		return { directory, older, newer, before, saves, getSaved: () => saved, list: (...boxes: { boxId: string }[]) => { listed = boxes as typeof listed; }, chain: (next: typeof history) => { history = next; } };
+	}
+
+	it('with a node, takes only the listed registrar box the node holds unspent', async () => {
+		const { directory, older, newer, list, getSaved } = stale({ node: true });
+		expect(ops((await directory.sync()).state)).toEqual(['Insert taken.erg', 'Insert alive.erg']);
+		const synced = getSaved();
+		// The index lists the spent box before its successor, then the spent box alone.
+		list(older.tip, newer.tip);
+		expect((await directory.sync()).tip.boxId).toBe(newer.tip.boxId);
+		list(older.tip);
+		await expect(directory.sync()).rejects.toThrow('spent V6 registrar box');
+		expect(getSaved()).toBe(synced);
+	});
+
+	it('without a node, refuses two listed registrar boxes, and a box older than the one synced', async () => {
+		const { directory, older, newer, before, list, chain, getSaved, saves } = stale({ node: false });
+		await directory.sync();
+		const synced = getSaved();
+		list(older.tip, newer.tip);
+		await expect(directory.sync()).rejects.toThrow('lists 2 V6 registrar boxes');
+		// The box after taken.erg's refresh, and the one before it: neither moves the directory back.
+		for (const box of [older.tip, before.tip]) {
+			list(box);
+			await expect(directory.sync()).rejects.toThrow('older than the one already synced');
+		}
+		expect(saves).toEqual([synced]);
+		// The chain moves on past the synced box: syncs work again.
+		const next = registrarHistory([{ name: 'taken.erg', nft: TAKEN }, { refresh: true }, { name: 'alive.erg', nft: ALIVE }, { name: 'again.erg', nft: AGAIN }]);
+		chain(next);
+		list(next.tip);
+		expect(ops((await directory.sync()).state)).toEqual(['Insert taken.erg', 'Insert alive.erg', 'Insert again.erg']);
+	});
+});
+
 describe('directory cache file', () => {
 	it('round-trips state, and a missing or unreadable file starts empty', async () => {
 		const dir = await mkdtemp(path.join(tmpdir(), 'mew-names-test-'));

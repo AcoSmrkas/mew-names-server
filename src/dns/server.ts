@@ -120,7 +120,7 @@ export async function startDnsServer(options: DnsServerOptions) {
 			if (zone?.source !== names) {
 				zone = { source: names, zones: options.zones, names: dnsNames(names), serial: Number(view.health().height), nameservers: options.nameservers, hostmaster: options.hostmaster, signer: options.signer, standbyKeys: options.standbyKeys ?? [], external };
 			}
-			report('ok', `DNS: serving ${names.size} active names at height ${zone.serial}.`);
+			if (lastStatus !== 'ok') report('ok', `DNS: serving ${names.size} active names at height ${zone.serial}.`);
 			return zone;
 		} catch (error) {
 			report('fail', `DNS: answering SERVFAIL: ${(error as Error).message} ${view.health().lastError ?? ''}`.trim());

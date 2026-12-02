@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createPublicKey, verify } from 'node:crypto';
-import { addressRecords, buildResponse, handleMessage, outsideTargets, parseQuery, RCODE, RECORD_TTL, resolve, signAnswer, slipResponse, TYPE, writeName, type ResourceRecord, type Signer, type ZoneData } from '../src/dns/zone';
+import { addressRecords, buildResponse, handleMessage, keptAnswers, outsideTargets, parseQuery, RCODE, RECORD_TTL, resolve, signAnswer, slipResponse, TYPE, writeName, type ResourceRecord, type Signer, type ZoneData } from '../src/dns/zone';
 import { createSigner, dsRecord, generateKeyPem, keyTag } from '../src/dns/dnssec';
 import type { WebRecord } from '../src/names/webRecords';
 
@@ -472,5 +472,71 @@ describe('DNSSEC', () => {
 		for (const message of [response, Uint8Array.from([1, 2, 3]), query('bad\x00name.erg', TYPE.A), query('alice.erg', TYPE.A, { flags: 0x2800 })]) {
 			expect(slipResponse(message)).toBeNull();
 		}
+	});
+});
+
+describe('answer cache', () => {
+	const pem = generateKeyPem();
+	let now = Date.UTC(2026, 10, 13, 22, 30);
+	const base = createSigner(pem, { now: () => now });
+	let signs = 0;
+	// Keeps every signature (also for missing names), so fresh answers are byte for byte the same.
+	const signer: Signer = { ...base, sign: (data, _cache, budget) => (signs += 1, base.sign(data, true, budget)) };
+	const data = (): ZoneData => ({ ...zone, signer });
+	const withDo = (message: Uint8Array) => (message[message.length - 4] = 0x80, message);
+	const names = ['alice.erg', 'ALICE.Erg', 'www.alice.erg', 'WwW.AlIcE.erg', 'shop.alice.erg', 'SHOP.alice.erg', 'x.shop.alice.erg', 'nope.erg', 'Nope.ERG', 'erg', 'ERG', 'plain.ergo', 'delegated.erg', 'DELEGATED.erg'];
+	const types = [TYPE.A, TYPE.AAAA, TYPE.TXT, TYPE.NS, TYPE.DS, TYPE.DNSKEY, TYPE.NSEC, TYPE.SOA, TYPE.ANY, TYPE.CNAME];
+	const kinds = [{}, { edns: 1232 }, { edns: 512, do: true }, { edns: 1232, do: true }];
+
+	it('answers a repeated question with the same bytes as a fresh answer, with the id, RD bit and name case of each query', () => {
+		const kept = data();
+		for (const name of names) for (const type of types) for (const kind of kinds) for (const transport of ['udp', 'tcp'] as const) {
+			const make = (asked: string, id: number, flags: number) => {
+				const message = query(asked, type, { id, edns: (kind as { edns?: number }).edns, flags });
+				return (kind as { do?: boolean }).do ? withDo(message) : message;
+			};
+			// Asked first in lowercase, with another id and RD bit.
+			handleMessage(make(name.toLowerCase(), 7, 0), transport, kept);
+			const message = make(name, 0xbeef, 0x0100);
+			const fresh = handleMessage(message, transport, data())!;
+			const again = handleMessage(message, transport, kept)!;
+			expect(Buffer.from(again).equals(Buffer.from(fresh)), `${name} ${type} ${JSON.stringify(kind)} ${transport}`).toBe(true);
+			// The question comes back as it was asked, case and all.
+			expect(Buffer.from(again.subarray(12, message.length - (kind.edns ? 11 : 0))).equals(Buffer.from(message.subarray(12, message.length - (kind.edns ? 11 : 0))))).toBe(true);
+			expect(header(again)).toMatchObject({ id: 0xbeef, rd: true });
+		}
+		// A repeated signed question is not signed again.
+		const message = withDo(query('alice.erg', TYPE.TXT, { edns: 1232 }));
+		handleMessage(message, 'udp', kept);
+		const before = signs;
+		expect(header(handleMessage(message, 'udp', kept)!)).toMatchObject({ an: 2, tc: false });
+		expect(signs).toBe(before);
+	});
+
+	it('keeps no answer for a missing name, and stays within its bounds', () => {
+		const kept = data();
+		for (let n = 0; n < 200; n += 1) handleMessage(withDo(query(`gone${n}.erg`, TYPE.A, { edns: 1232 })), 'udp', kept);
+		for (let n = 0; n < 200; n += 1) handleMessage(query(`gone${n}.alice.erg`, TYPE.A), 'udp', kept);
+		expect(keptAnswers(kept).entries).toBe(0);
+		// 25,000 different questions at a name that exists (no data of each type).
+		for (let type = 1000; type < 26_000; type += 1) {
+			const message = query('alice.erg', 0);
+			message.set([type >> 8, type & 0xff], message.length - 4);
+			handleMessage(message, 'udp', kept);
+		}
+		const { entries, bytes } = keptAnswers(kept);
+		expect(entries).toBe(20_000);
+		expect(bytes).toBeLessThanOrEqual(8 * 1024 * 1024);
+	});
+
+	it('starts again when the signatures move to the next hour', () => {
+		const kept = data();
+		const message = withDo(query('alice.erg', TYPE.A, { edns: 1232 }));
+		const first = handleMessage(message, 'udp', kept)!;
+		expect(Buffer.from(handleMessage(message, 'udp', kept)!).equals(Buffer.from(first))).toBe(true);
+		now += 3_600_000;
+		const later = handleMessage(message, 'udp', kept)!;
+		expect(Buffer.from(later).equals(Buffer.from(first))).toBe(false);
+		expect(later.length).toBe(first.length);
 	});
 });

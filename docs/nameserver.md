@@ -37,7 +37,7 @@ With `MEW_NAMES_DNS_KEY_FILE` set, the server signs `erg` and `ergo` online with
 - a missing name or type is answered with compact denial (RFC 9824): NOERROR and one signed NSEC at the query name listing the types it has, with NXNAME when the name does not exist;
 - at a delegation, the owner's DS records are signed, or a signed NSEC proves there are none (an unsigned child zone);
 - a query for type NSEC gets that NSEC as its answer, with its RRSIG when DO is set;
-- signatures run from an hour before the current hour for a day, so records of a name that changed hands cannot be replayed for longer than that. Recent signatures are cached; those for missing names are not.
+- signatures run from an hour before the current hour for a day, so records of a name that changed hands cannot be replayed for longer than that. Recent signatures are cached; those for missing names are not. Recent answers for names that exist are cached too (up to 20,000), with the query's id and name case put back on each.
 
 Set `MEW_NAMES_DNS_SIGNED=1` once the DS is published: the server then refuses to start without the key, instead of serving unsigned answers that every validating resolver would reject.
 

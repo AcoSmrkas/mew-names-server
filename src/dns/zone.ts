@@ -214,33 +214,118 @@ export function slipResponse(message: Uint8Array): Uint8Array | null {
  * that includes a referral whose glue does not fit (RFC 9471 requires all of
  * it or TC). `limit` overrides the size limit (0 always truncates).
  */
-export function buildResponse(query: Query, answer: Answer, transport: 'udp' | 'tcp', limit = transport === 'tcp' ? 65535 : query.edns ? Math.min(Math.max(query.edns.size, 512), MAX_UDP) : 512): Uint8Array {
-	const question = [...writeName(query.question.name), ...u16(query.question.type), ...u16(query.question.class)];
+export function buildResponse(query: Query, answer: Answer, transport: 'udp' | 'tcp', limit = sizeLimit(query, transport)): Uint8Array {
+	return finish(encode(query, answer), limit);
+}
+
+const sizeLimit = (query: Query, transport: 'udp' | 'tcp') => (transport === 'tcp' ? 65535 : query.edns ? Math.min(Math.max(query.edns.size, 512), MAX_UDP) : 512);
+
+/**
+ * A whole answer message, with what is needed to truncate it or to send it
+ * for another query with the same question: where the question ends, where
+ * the OPT record starts (or -1), and where each name equal to the question
+ * name starts (the question's own and the records' owners).
+ */
+type Encoded = { full: Uint8Array; questionEnd: number; opt: number; names: number[] };
+
+function encode(query: Query, answer: Answer): Encoded {
+	const qname = writeName(query.question.name);
+	const question = [...qname, ...u16(query.question.type), ...u16(query.question.class)];
 	// OPT: root name, type 41, our UDP size as class, the extended rcode, version 0, the DO bit echoed.
 	const opt = query.edns ? [0, ...u16(TYPE.OPT), ...u16(MAX_UDP), answer.rcode >> 4, 0, query.edns.do ? 0x80 : 0, 0, 0, 0] : [];
-	const header = (tc: boolean, an: number, ns: number, ar: number) => [
-		...u16(query.id),
-		0x80 | (answer.aa ? 0x04 : 0) | (tc ? 0x02 : 0) | (query.rd ? 0x01 : 0),
-		answer.rcode & 0xf,
-		...u16(1), ...u16(an), ...u16(ns), ...u16(ar + (query.edns ? 1 : 0))
-	];
 	const answers = [...answer.answers, ...(answer.extra ?? [])];
 	const glue = answer.glue ?? [];
-	const records = [...answers, ...answer.authority, ...glue].flatMap(writeRecord);
-	const full = [...header(false, answers.length, answer.authority.length, glue.length), ...question, ...records, ...opt];
-	if (full.length <= limit) return Uint8Array.from(full);
-	return Uint8Array.from([...header(true, 0, 0, 0), ...question, ...opt]);
+	const out = [
+		...u16(query.id),
+		0x80 | (answer.aa ? 0x04 : 0) | (query.rd ? 0x01 : 0),
+		answer.rcode & 0xf,
+		...u16(1), ...u16(answers.length), ...u16(answer.authority.length), ...u16(glue.length + (query.edns ? 1 : 0)),
+		...question
+	];
+	const names = [12];
+	const folded = query.question.name.toLowerCase();
+	for (const record of [...answers, ...answer.authority, ...glue]) {
+		if (record.name.toLowerCase() === folded) names.push(out.length);
+		for (const byte of writeRecord(record)) out.push(byte);
+	}
+	const optAt = query.edns ? out.length : -1;
+	for (const byte of opt) out.push(byte);
+	return { full: Uint8Array.from(out), questionEnd: 12 + question.length, opt: optAt, names };
+}
+
+/** The message as it goes out: whole, or truncated (TC, the question and OPT only) when over `limit`. */
+function finish(encoded: Encoded, limit: number): Uint8Array {
+	const { full, questionEnd, opt } = encoded;
+	if (full.length <= limit) return full;
+	const optBytes = opt >= 0 ? full.subarray(opt) : new Uint8Array(0);
+	const reply = new Uint8Array(questionEnd + optBytes.length);
+	reply.set(full.subarray(0, questionEnd));
+	reply.set(optBytes, questionEnd);
+	reply[2] |= 0x02;
+	reply.fill(0, 6, 10);
+	reply[10] = 0;
+	reply[11] = opt >= 0 ? 1 : 0;
+	return reply;
+}
+
+/**
+ * `encoded` (made for the lowercase question) for this query: its id, its RD
+ * bit, and its question name as written, case and all, at every place the
+ * question name is (many resolvers check that the case they sent comes back).
+ */
+function forQuery(encoded: Encoded, message: Uint8Array, query: Query): Encoded {
+	const full = Uint8Array.from(encoded.full);
+	full[0] = query.id >> 8;
+	full[1] = query.id & 0xff;
+	full[2] = (full[2] & ~0x01) | (query.rd ? 0x01 : 0);
+	const length = encoded.questionEnd - 12 - 4;
+	const written = message.subarray(12, 12 + length);
+	if (!written.every((byte, n) => byte === encoded.full[12 + n])) for (const at of encoded.names) full.set(written, at);
+	return { ...encoded, full };
 }
 
 // ---------------------------------------------------------------- zone logic
 
 const TYPE_OF: Record<WebRecord['type'], number> = { A: TYPE.A, AAAA: TYPE.AAAA, CNAME: TYPE.CNAME, NS: TYPE.NS, TXT: TYPE.TXT, DS: TYPE.DS, TLSA: TYPE.TLSA };
 
+/** RDATA of each record, made once: records do not change while a snapshot of the zone is served. */
+const RDATA = new WeakMap<WebRecord, Uint8Array>();
+
 function rdata(record: WebRecord): Uint8Array {
-	const data = webRecordData(record)!;
-	if (record.type === 'CNAME' || record.type === 'NS') return Uint8Array.from(writeName(record.value));
-	if (record.type === 'TXT') return Uint8Array.from([data.length, ...data]);
+	let data = RDATA.get(record);
+	if (data) return data;
+	data = webRecordData(record)!;
+	if (record.type === 'CNAME' || record.type === 'NS') data = Uint8Array.from(writeName(record.value));
+	else if (record.type === 'TXT') data = Uint8Array.from([data.length, ...data]);
+	RDATA.set(record, data);
 	return data;
+}
+
+/**
+ * One name's records by host, the hosts with NS records (delegations) from the
+ * top down, and every host that has records below it. Made once per records
+ * array.
+ */
+type HostIndex = { byHost: Map<string, WebRecord[]>; cuts: string[]; parents: Set<string> };
+const HOSTS = new WeakMap<WebRecord[], HostIndex>();
+
+function hostsOf(records: WebRecord[]): HostIndex {
+	let index = HOSTS.get(records);
+	if (index) return index;
+	const byHost = new Map<string, WebRecord[]>();
+	const parents = new Set<string>();
+	for (const record of records) {
+		const list = byHost.get(record.host);
+		if (list) list.push(record);
+		else byHost.set(record.host, [record]);
+		const labels = record.host.split('.');
+		for (let n = 1; n < labels.length; n += 1) parents.add(labels.slice(n).join('.'));
+	}
+	const depth = (host: string) => (host ? host.split('.').length : 0);
+	const cuts = [...new Set(records.filter((record) => record.type === 'NS').map((record) => record.host))].sort((a, b) => depth(a) - depth(b));
+	index = { byHost, cuts, parents };
+	HOSTS.set(records, index);
+	return index;
 }
 
 const fqdn = (host: string, name: string) => (host ? `${host}.${name}` : name);
@@ -282,13 +367,13 @@ function soa(zone: string, data: ZoneData): ResourceRecord {
  * at their host. Below the cut those records are not answered on their own,
  * so this is the only way a resolver finds those nameservers.
  */
-function glueOf(records: WebRecord[], name: string, owner: string, servers: WebRecord[]): ResourceRecord[] {
+function glueOf(hosts: HostIndex, name: string, owner: string, servers: WebRecord[]): ResourceRecord[] {
 	const glue: ResourceRecord[] = [];
 	for (const target of new Set(servers.map((record) => targetHost(record.value)))) {
 		if (target !== owner && !target.endsWith(`.${owner}`)) continue;
 		const host = target === name ? '' : target.slice(0, -(name.length + 1));
-		for (const record of records) {
-			if (record.host === host && (record.type === 'A' || record.type === 'AAAA')) glue.push({ name: target, type: TYPE_OF[record.type], ttl: RECORD_TTL, data: rdata(record) });
+		for (const record of hosts.byHost.get(host) ?? []) {
+			if (record.type === 'A' || record.type === 'AAAA') glue.push({ name: target, type: TYPE_OF[record.type], ttl: RECORD_TTL, data: rdata(record) });
 		}
 	}
 	return glue;
@@ -331,21 +416,19 @@ export function resolve(data: ZoneData, question: Question): Answer {
 	const records = data.names.get(name);
 	if (!records) return empty(RCODE.NXDOMAIN);
 	const host = labels.slice(0, -2).join('.');
+	const hosts = hostsOf(records);
 
 	// The topmost delegation at or above the queried host wins.
-	const cuts = [...new Set(records.filter((record) => record.type === 'NS').map((record) => record.host))]
-		.filter((cut) => cut === '' || host === cut || host.endsWith(`.${cut}`))
-		.sort((a, b) => (a ? a.split('.').length : 0) - (b ? b.split('.').length : 0));
-	const cut = cuts[0];
+	const cut = hosts.cuts.find((cut) => cut === '' || host === cut || host.endsWith(`.${cut}`));
 	if (cut !== undefined) {
-		const at = (type: WebRecord['type']) => records.filter((record) => record.host === cut && record.type === type);
+		const at = (type: WebRecord['type']) => (hosts.byHost.get(cut) ?? []).filter((record) => record.type === type);
 		if (question.type === TYPE.DS && host === cut) {
 			const ds = at('DS').map((record) => ({ name: question.name, type: TYPE.DS, ttl: RECORD_TTL, data: rdata(record) }));
 			return ds.length ? ok(ds) : empty(RCODE.NOERROR, [TYPE.NS]);
 		}
 		const owner = fqdn(cut, name);
 		const ds = at('DS').map((record) => ({ name: owner, type: TYPE.DS, ttl: RECORD_TTL, data: rdata(record) }));
-		const glue = glueOf(records, name, owner, at('NS'));
+		const glue = glueOf(hosts, name, owner, at('NS'));
 		return {
 			rcode: RCODE.NOERROR, aa: false, answers: [],
 			authority: at('NS').map((record) => ({ name: owner, type: TYPE.NS, ttl: RECORD_TTL, data: rdata(record) })),
@@ -354,9 +437,9 @@ export function resolve(data: ZoneData, question: Question): Answer {
 		};
 	}
 
-	const here = records.filter((record) => record.host === host);
+	const here = hosts.byHost.get(host) ?? [];
 	// The name itself, a host with records, or a host with records below it exists.
-	const exists = host === '' || here.length > 0 || records.some((record) => record.host.endsWith(`.${host}`));
+	const exists = host === '' || here.length > 0 || hosts.parents.has(host);
 	// A CNAME answers every type at its host, ANY too; in a signed zone the host also has an NSEC.
 	const cname = here.find((record) => record.type === 'CNAME');
 	if (cname && question.type !== TYPE.CNAME && !(question.type === TYPE.NSEC && data.signer)) {
@@ -496,11 +579,52 @@ function signWithin(answer: Answer, zone: string, signer: Signer, budget?: () =>
 }
 
 /**
+ * Answers kept per snapshot of the zone data, so a repeated question is not
+ * resolved, signed and encoded again. Keyed by the lowercase question name,
+ * type, class and whether the query had EDNS and DO; the id, the RD bit and
+ * the case of the question name are set per query, and truncation is decided
+ * per query. Only answers for names that exist are kept, never one with
+ * addresses from outside lookups. Emptied when the signatures' hour changes.
+ */
+const CACHE_ENTRIES = 20_000;
+const CACHE_BYTES = 8 * 1024 * 1024;
+type AnswerCache = { hour: number; entries: Map<string, Encoded>; bytes: number };
+const ANSWERS = new WeakMap<ZoneData, AnswerCache>();
+
+function answersOf(data: ZoneData): AnswerCache {
+	const hour = Math.floor((data.signer?.now?.() ?? Date.now()) / 3_600_000);
+	let cache = ANSWERS.get(data);
+	if (!cache || cache.hour !== hour) {
+		cache = { hour, entries: new Map(), bytes: 0 };
+		ANSWERS.set(data, cache);
+	}
+	return cache;
+}
+
+/** How many answers are kept for this zone data, and their size (for tests). */
+export function keptAnswers(data: ZoneData) {
+	const cache = ANSWERS.get(data);
+	return { entries: cache?.entries.size ?? 0, bytes: cache?.bytes ?? 0 };
+}
+
+function remember(cache: AnswerCache, key: string, encoded: Encoded) {
+	if (encoded.full.length > CACHE_BYTES) return;
+	// The oldest go first.
+	for (const [oldKey, old] of cache.entries) {
+		if (cache.entries.size < CACHE_ENTRIES && cache.bytes + encoded.full.length <= CACHE_BYTES) break;
+		cache.entries.delete(oldKey);
+		cache.bytes -= old.full.length;
+	}
+	cache.entries.set(key, encoded);
+	cache.bytes += encoded.full.length;
+}
+
+/**
  * Parses, resolves and encodes one message; null means send nothing.
  * `canSign` is asked for each signature that has to be made (cached ones are
  * free); when it says no, the answer is truncated (over UDP the client
- * retries over TCP, which cannot be spoofed). `zones` are the zones served, so other zones are refused even
- * while there is no zone data.
+ * retries over TCP, which cannot be spoofed). `zones` are the zones served,
+ * so other zones are refused even while there is no zone data.
  */
 export function handleMessage(message: Uint8Array, transport: 'udp' | 'tcp', data: ZoneData | null, canSign?: () => boolean, zones?: string[]): Uint8Array | null {
 	let query: Query | null;
@@ -518,20 +642,35 @@ export function handleMessage(message: Uint8Array, transport: 'udp' | 'tcp', dat
 		const ours = query.question.class === CLASS_IN && (zones ?? [asked]).includes(asked);
 		return buildResponse(query, { rcode: ours ? RCODE.SERVFAIL : RCODE.REFUSED, aa: false, answers: [], authority: [] }, transport);
 	}
-	const answer = resolve(data, query.question);
-	const zone = query.question.name.toLowerCase().split('.').filter(Boolean).at(-1) ?? '';
+	const limit = sizeLimit(query, transport);
+	// Answered for the lowercase name; the name as asked is put back in forQuery.
+	const folded: Query = { ...query, question: { ...query.question, name: query.question.name.toLowerCase() } };
+	const { name, type } = folded.question;
+	const key = `${name} ${type} ${folded.question.class} ${query.edns ? (query.edns.do ? 'do' : 'edns') : '-'}`;
+	const cache = answersOf(data);
+	const kept = cache.entries.get(key);
+	if (kept) return finish(forQuery(kept, message, query), limit);
+
+	const answer = resolve(data, folded.question);
+	const keep = answer.rcode === RCODE.NOERROR && !answer.denial?.missing && !answer.extra && (!answer.delegation || answer.delegation.owner === name);
+	const send = (final: Answer, cacheable: boolean) => {
+		const encoded = encode(folded, final);
+		if (cacheable) remember(cache, key, encoded);
+		return finish(forQuery(encoded, message, query), limit);
+	};
+	const zone = name.split('.').filter(Boolean).at(-1) ?? '';
 	const sign = data.signer && query.edns?.do && (answer.rcode === RCODE.NOERROR || answer.rcode === RCODE.NXDOMAIN);
 	if (!sign) {
 		// Asked for the NSEC without DO: the NSEC alone, still the record that was asked for.
 		const nsecOnly = data.signer && answer.denial?.asAnswer;
-		return buildResponse(query, nsecOnly ? { ...answer, rcode: RCODE.NOERROR, answers: [denialNsec(answer.denial!)], authority: [] } : answer, transport);
+		return send(nsecOnly ? { ...answer, rcode: RCODE.NOERROR, answers: [denialNsec(answer.denial!)], authority: [] } : answer, keep);
 	}
 	let signed: Answer;
 	try {
 		signed = signWithin(answer, zone, data.signer!, canSign);
 	} catch (error) {
-		if (error instanceof SignRefused) return buildResponse(query, answer, transport, 0);
+		if (error instanceof SignRefused) return finish(forQuery(encode(folded, answer), message, query), 0);
 		throw error;
 	}
-	return buildResponse(query, signed, transport);
+	return send(signed, keep);
 }

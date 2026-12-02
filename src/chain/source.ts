@@ -69,6 +69,17 @@ export type ChainSourceOptions = {
 const base = (url: string) => url.replace(/\/+$/, '');
 const shortPath = (path: string) => path.split('?')[0].slice(0, 60);
 
+/** A node without extraIndex answers every /blockchain path with HTTP 500 and this text. */
+const NO_EXTRA_INDEX = /extra indexing is not enabled/i;
+const NO_INDEX_HINT = 'This node has no box index: run it with extraIndex = true, or also set an explorer API.';
+const errorText = async (response: { json(): Promise<any> }) => {
+	try {
+		return JSON.stringify(await response.json());
+	} catch {
+		return '';
+	}
+};
+
 function heightFrom(value: unknown) {
 	const height = Number(value);
 	if (!Number.isSafeInteger(height) || height <= 0) throw new Error('Could not read the current network height.');
@@ -85,7 +96,10 @@ export function createChainSource(options: ChainSourceOptions): ChainSource {
 	async function request(kind: 'Explorer' | 'Node', root: string, path: string, allow404 = false) {
 		const response = await fetchImpl(`${root}${path}`, { signal: AbortSignal.timeout(timeoutMs) });
 		if (allow404 && response.status === 404) return null;
-		if (!response.ok) throw new Error(`${kind} request failed (${response.status}) for ${shortPath(path)}.`);
+		if (!response.ok) {
+			if (kind === 'Node' && path.startsWith('/blockchain/') && response.status === 500 && NO_EXTRA_INDEX.test(await errorText(response))) throw new Error(NO_INDEX_HINT);
+			throw new Error(`${kind} request failed (${response.status}) for ${shortPath(path)}.`);
+		}
 		return response.json();
 	}
 	const fromNode = (path: string, allow404 = false) => request('Node', node!, path, allow404);
@@ -137,8 +151,9 @@ export function createChainSource(options: ChainSourceOptions): ChainSource {
 
 	// One node with extraIndex: the same data from its /blockchain index.
 	const indexedHeight = async () => {
+		// Older nodes have no such path at all.
 		const answer = await fromNode('/blockchain/indexedHeight', true);
-		if (answer === null) throw new Error('This node has no box index: run it with extraIndex = true, or also set an explorer API.');
+		if (answer === null) throw new Error(NO_INDEX_HINT);
 		return heightFrom(answer.indexedHeight);
 	};
 	return {

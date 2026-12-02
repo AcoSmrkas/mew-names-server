@@ -21,7 +21,7 @@ function fakeNode() {
 		boxes: [history.tip, recordBox({ name: 'alice.erg', tokenId: ALICE, controller: 'alice' }), recordBox({ name: 'bob.erg', tokenId: BOB, controller: 'bob' })] as TestBox[],
 		height: HEIGHT,
 		indexLag: 0,
-		extraIndex: true,
+		extraIndex: true as boolean | 'no route',
 		paths: [] as string[]
 	};
 	const blocks = new Map<number, { id: string; parentId: string; transactions: any[] }>();
@@ -33,8 +33,13 @@ function fakeNode() {
 		const path = url.slice('node'.length);
 		state.paths.push(path.split('?')[0]);
 		const indexed = state.height - state.indexLag;
-		if (path === '/info') return ok({ fullHeight: state.height, isExplorer: state.extraIndex, network: 'mainnet' });
-		if (path === '/blockchain/indexedHeight') return state.extraIndex ? ok({ indexedHeight: indexed, fullHeight: state.height }) : missing();
+		if (path === '/info') return ok({ fullHeight: state.height, isExplorer: state.extraIndex === true, network: 'mainnet' });
+		if (path.startsWith('/blockchain/') && state.extraIndex !== true) {
+			// What a node without extraIndex answers on every /blockchain path; an old node has no such route.
+			if (state.extraIndex === 'no route') return missing();
+			return { ok: false, status: 500, json: async () => ({ error: 500, reason: 'internal.error', detail: 'Extra indexing is not enabled' }) };
+		}
+		if (path === '/blockchain/indexedHeight') return ok({ indexedHeight: indexed, fullHeight: state.height });
 		const token = path.match(/^\/blockchain\/box\/unspent\/byTokenId\/([0-9a-f]{64})\?offset=0&limit=10$/)?.[1];
 		if (token) return ok(state.boxes.filter((box) => box.assets.some((asset) => asset.tokenId === token)).map(plain));
 		const tx = path.match(/^\/blockchain\/transaction\/byId\/([0-9a-f]{64})$/)?.[1];
@@ -127,5 +132,8 @@ describe('own-node mode (a node with extraIndex, no explorer)', () => {
 		expect(await sync.index.poll()).toBe(false);
 		expect(sync.index.lastError()).toContain('extraIndex');
 		expect((await get('/v1/resolve?name=alice.erg'))).toMatchObject({ status: 502 });
+		node.state.extraIndex = 'no route';
+		expect(await sync.index.poll()).toBe(false);
+		expect(sync.index.lastError()).toContain('extraIndex');
 	});
 });

@@ -133,25 +133,88 @@ describe('nameserver limits', () => {
 	const web = encodeWebRecords([{ host: '', type: 'A', value: '192.0.2.7' }]);
 	const world = () => setup({ names: { 'alice.erg': { tokenId: 'a1'.repeat(32) } }, boxes: [recordBox({ name: 'alice.erg', tokenId: 'a1'.repeat(32), web })] });
 
-	it('counts TCP connections per client network', async () => {
+	const closed = (socket: net.Socket) => new Promise<void>((resolve) => (socket.destroyed ? resolve() : socket.once('close', () => resolve())));
+	const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+	it('counts TCP connections per client network, and makes room by closing the least recently active idle one', async () => {
 		const { index } = world();
 		await index.refresh();
 		const { server, port } = await serve({ view: index.view({ maxStaleMs: 900_000 }), rate: 1000, signRate: 500, log: () => {} });
-		// Linux routes all of 127/8 to loopback, so the ninth connection can come from another address in the /24.
+		// Linux routes all of 127/8 to loopback, so the connections can come from other addresses in the /24.
 		const other = process.platform === 'linux' ? (n: number) => `127.0.0.${n + 2}` : () => undefined;
 		const clients = Array.from({ length: 8 }, (_, n) => tcpClient(port, other(n)));
 		try {
 			for (const client of clients) expect(rcode((await client.ask(query('alice.erg', TYPE.A)))!)).toBe(RCODE.NOERROR);
+			// The first asks again, so the second is now the least recently active.
+			expect(rcode((await clients[0].ask(query('alice.erg', TYPE.A)))!)).toBe(RCODE.NOERROR);
 			const ninth = tcpClient(port, other(8));
-			expect(await ninth.ask(query('alice.erg', TYPE.A))).toBeNull();
-			// Closing one frees a place.
-			await new Promise<void>((resolve) => { clients[0].socket.once('close', () => resolve()); clients[0].socket.destroy(); });
-			await new Promise((resolve) => setTimeout(resolve, 50));
-			const next = tcpClient(port, other(9));
-			expect(rcode((await next.ask(query('alice.erg', TYPE.A)))!)).toBe(RCODE.NOERROR);
-			next.socket.destroy();
+			clients.push(ninth);
+			expect(rcode((await ninth.ask(query('alice.erg', TYPE.A)))!)).toBe(RCODE.NOERROR);
+			await closed(clients[1].socket);
+			expect(clients[0].socket.destroyed).toBe(false);
+			// Connections in the middle of a query are not closed: with all of them busy, a new one is refused.
+			const open = clients.filter((client) => !client.socket.destroyed);
+			expect(open).toHaveLength(8);
+			for (const client of open) client.socket.write(Buffer.from([0, 30, 1, 2, 3]));
+			await settle();
+			expect(await tcpClient(port, other(9)).ask(query('alice.erg', TYPE.A))).toBeNull();
+			expect(open.every((client) => !client.socket.destroyed)).toBe(true);
 		} finally {
 			for (const client of clients) client.socket.destroy();
+			server.close();
+		}
+	});
+
+	it('caps TCP connections in all, and makes room the same way', async () => {
+		const { index } = world();
+		await index.refresh();
+		const { server, port } = await serve({ view: index.view({ maxStaleMs: 900_000 }), rate: 1000, signRate: 500, log: () => {}, tcp: { maxConnections: 3 } });
+		const clients = [tcpClient(port)];
+		try {
+			// One at a time: each new one is the most recently active.
+			for (let n = 0; n < 4; n += 1) {
+				if (n > 0) clients.push(tcpClient(port));
+				expect(rcode((await clients[n].ask(query('alice.erg', TYPE.A)))!)).toBe(RCODE.NOERROR);
+			}
+			await closed(clients[0].socket);
+			expect(clients.slice(1).every((client) => !client.socket.destroyed)).toBe(true);
+		} finally {
+			for (const client of clients) client.socket.destroy();
+			server.close();
+		}
+	});
+
+	it('closes a TCP connection that sends no whole query in time', async () => {
+		const { index } = world();
+		await index.refresh();
+		const { server, port } = await serve({ view: index.view({ maxStaleMs: 900_000 }), rate: 1000, signRate: 500, log: () => {}, tcp: { firstQueryMs: 300 } });
+		const silent = tcpClient(port);
+		const partial = tcpClient(port);
+		const asking = tcpClient(port);
+		try {
+			const start = Date.now();
+			partial.socket.write(Buffer.from([0, 30, 1, 2, 3]));
+			expect(rcode((await asking.ask(query('alice.erg', TYPE.A)))!)).toBe(RCODE.NOERROR);
+			await Promise.all([closed(silent.socket), closed(partial.socket)]);
+			expect(Date.now() - start).toBeLessThan(2000);
+			// One that asked in time stays open.
+			expect(rcode((await asking.ask(query('alice.erg', TYPE.A)))!)).toBe(RCODE.NOERROR);
+		} finally {
+			for (const client of [silent, partial, asking]) client.socket.destroy();
+			server.close();
+		}
+	});
+
+	it('refuses a TCP message longer than any query', async () => {
+		const { index } = world();
+		await index.refresh();
+		const { server, port } = await serve({ view: index.view({ maxStaleMs: 900_000 }), rate: 1000, signRate: 500, log: () => {} });
+		const client = tcpClient(port);
+		try {
+			client.socket.write(Buffer.from([0x20, 0x00]));
+			await closed(client.socket);
+		} finally {
+			client.socket.destroy();
 			server.close();
 		}
 	});

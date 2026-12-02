@@ -370,35 +370,88 @@ export function createUdpLimiter(rate: number, slip: number) {
 export const TCP_MAX_PER_NETWORK = 8;
 /** Open TCP connections per IPv6 site (/48). */
 export const TCP_MAX_PER_SITE = 16;
+/** Open TCP connections in all, over every listen address. */
+export const TCP_MAX_CONNECTIONS = 4096;
+/** How many of the least recently active connections are looked at for one to close. */
+const EVICT_SCAN = 64;
+
+/** What the limits need from an open TCP connection. */
+export type TcpConnection = {
+	/** No partial query read and no answer waiting to be sent. */
+	idle(): boolean;
+	close(): void;
+};
+
+type TcpEntry = { keys: string[]; sets: Set<TcpEntry>[]; connection: TcpConnection; ended: boolean };
 
 /**
  * TCP limits: connections and queries per client network (/24 or /56: 8, and
  * 5x the UDP rate) and per IPv6 site (/48: 16, and 10x the UDP rate), and
  * new signatures: `signRate` a second for all clients, of which one network
  * (/24, or /48 for IPv6) gets at most a tenth (see createSignBudget).
+ *
+ * When a network, a site or the whole server is full, the least recently
+ * active idle connection in it is closed to make room; only when none of
+ * those is idle is the new connection refused.
  */
-export function createTcpLimits(options: { rate: number; signRate: number }) {
-	const open = new Map<string, number>();
+export function createTcpLimits(options: { rate: number; signRate: number; maxConnections?: number }) {
+	const groups = new Map<string, Set<TcpEntry>>();
+	const all = new Set<TcpEntry>();
+	const maxConnections = options.maxConnections ?? TCP_MAX_CONNECTIONS;
 	const queries = createBuckets();
 	const canSign = createSignBudget(options.signRate);
-	const count = (key: string, change: number) => {
-		const next = (open.get(key) ?? 0) + change;
-		if (next > 0) open.set(key, next);
-		else open.delete(key);
+	const end = (entry: TcpEntry) => {
+		if (entry.ended) return;
+		entry.ended = true;
+		for (const set of entry.sets) set.delete(entry);
+		entry.keys.forEach((key, n) => entry.sets[n].size === 0 && groups.delete(key));
+	};
+	/** The least recently active idle connection in `set`, looking at no more than EVICT_SCAN. */
+	const oldestIdle = (set: Set<TcpEntry>) => {
+		let looked = 0;
+		for (const entry of set) {
+			if (looked++ >= EVICT_SCAN) break;
+			if (entry.connection.idle()) return entry;
+		}
+		return null;
 	};
 	return {
-		/** Counts a new connection; returns the function that ends it, or null when its network or site is full. */
-		connect(address: string): (() => void) | null {
+		/**
+		 * Counts a new connection. When its network, site or the server is full,
+		 * closes the least recently active idle connection there; returns null
+		 * when there is none. `touch` marks the connection active.
+		 */
+		connect(address: string, connection: TcpConnection = { idle: () => false, close() {} }): { end(): void; touch(): void } | null {
 			const keys = [`n ${networkOf(address)}`];
 			if (isIpv6Client(address)) keys.push(`s ${siteOf(address)}`);
 			const limits = [TCP_MAX_PER_NETWORK, TCP_MAX_PER_SITE];
-			if (keys.some((key, n) => (open.get(key) ?? 0) >= limits[n])) return null;
-			for (const key of keys) count(key, 1);
-			let ended = false;
-			return () => {
-				if (ended) return;
-				ended = true;
-				for (const key of keys) count(key, -1);
+			// Networks sit inside sites, sites inside the server: closing one connection
+			// in the smallest full group makes room in every group around it.
+			const sets = [...keys.map((key) => groups.get(key)), all];
+			const full = sets.findIndex((set, n) => set !== undefined && set.size >= (n < keys.length ? limits[n] : maxConnections));
+			if (full >= 0) {
+				const victim = oldestIdle(sets[full]!);
+				if (!victim) return null;
+				end(victim);
+				victim.connection.close();
+			}
+			const entry: TcpEntry = { keys, sets: [], connection, ended: false };
+			for (const key of keys) {
+				let set = groups.get(key);
+				if (!set) groups.set(key, (set = new Set()));
+				entry.sets.push(set);
+			}
+			entry.sets.push(all);
+			for (const set of entry.sets) set.add(entry);
+			return {
+				end: () => end(entry),
+				touch() {
+					if (entry.ended) return;
+					for (const set of entry.sets) {
+						set.delete(entry);
+						set.add(entry);
+					}
+				}
 			};
 		},
 		/**
@@ -414,9 +467,9 @@ export function createTcpLimits(options: { rate: number; signRate: number }) {
 		 * the TCP budget are both checked before either is taken.
 		 */
 		canSign,
-		/** Connections open now, by network and site (for tests). */
+		/** Connections open now (for tests). */
 		get open() {
-			return open.size;
+			return all.size;
 		}
 	};
 }

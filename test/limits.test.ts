@@ -211,11 +211,36 @@ describe('TCP limits', () => {
 		const other = Array.from({ length: 10 }, () => limits.connect('2001:db8:8:100::1'));
 		expect(other.filter(Boolean)).toHaveLength(TCP_MAX_PER_NETWORK);
 		// Closing frees a place.
-		other[0]!();
-		other[0]!();
+		other[0]!.end();
+		other[0]!.end();
 		expect(limits.connect('2001:db8:8:100::2')).not.toBeNull();
 		// IPv4 counts per /24.
 		expect(Array.from({ length: 10 }, (_, n) => limits.connect(`192.0.2.${n}`)).filter(Boolean)).toHaveLength(TCP_MAX_PER_NETWORK);
+	});
+
+	it('makes room by closing the least recently active idle connection in the full group', () => {
+		const limits = createTcpLimits({ rate: 20, signRate: 500, maxConnections: 20 });
+		const make = (busy = false) => {
+			const state = { busy, closed: false };
+			return { state, connection: { idle: () => !state.busy, close: () => { state.closed = true; } } };
+		};
+		// A /24 full of idle connections: the one touched least recently goes.
+		const net = Array.from({ length: TCP_MAX_PER_NETWORK }, () => make());
+		const handles = net.map(({ connection }, n) => limits.connect(`192.0.2.${n}`, connection)!);
+		handles[0].touch();
+		const extra = make();
+		expect(limits.connect('192.0.2.200', extra.connection)).not.toBeNull();
+		expect(net.map(({ state }) => state.closed)).toEqual([false, true, false, false, false, false, false, false]);
+		expect(limits.open).toBe(TCP_MAX_PER_NETWORK);
+		// Busy connections stay: with none idle, the new one is refused.
+		for (const { state } of [...net, extra]) state.busy = true;
+		expect(limits.connect('192.0.2.201', make().connection)).toBeNull();
+		// The server is full (20) with 12 more from other networks: an idle one there goes, not a busy /24 one.
+		const others = Array.from({ length: 12 }, (_, n) => make());
+		others.forEach(({ connection }, n) => expect(limits.connect(`198.51.${n}.1`, connection)).not.toBeNull());
+		expect(limits.connect('203.0.113.1', make().connection)).not.toBeNull();
+		expect(others.map(({ state }) => state.closed)).toEqual([true, ...new Array(11).fill(false)]);
+		expect(limits.open).toBe(20);
 	});
 
 	it('limits queries per IPv6 /48 as well as per /56', () => {

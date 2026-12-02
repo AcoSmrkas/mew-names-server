@@ -41,6 +41,8 @@ export type DnsServerOptions = {
 	/** DNSKEY RDATA of keys published but not signing (during a key change). */
 	standbyKeys?: Uint8Array[];
 	log?: (line: string) => void;
+	/** TCP connections in all and the time a connection has for its first query; tests set them lower. */
+	tcp?: { maxConnections?: number; firstQueryMs?: number };
 };
 
 /** Hosts without IPv6 egress: never try AAAA first. Call once at start-up, before any lookup. */
@@ -56,15 +58,17 @@ const MAX_TARGETS = 1000;
 const MISSING = new Set(['ENODATA', 'ENOTFOUND', 'NOTFOUND', 'ENONAME']);
 
 // TCP: one handshake per client, so no spoofing, but each connection is bounded:
-// connections and queries per client network and IPv6 site (see limits.ts),
-// queries per connection, lifetime, idle time, and unread output (a client that
-// sends without reading is dropped).
-const TCP_MAX_CONNECTIONS = 200;
+// connections and queries per client network and IPv6 site, and connections in
+// all (see limits.ts); time to the first query, queries per connection,
+// lifetime, idle time, and query size. While an answer waits to be sent, no
+// more queries are read, so a client that sends without reading holds at most
+// one socket buffer of answers, and is dropped when it stays idle.
+const TCP_FIRST_QUERY_MS = 2000;
 const TCP_MAX_QUERIES = 100;
 const TCP_IDLE_MS = 10_000;
 const TCP_LIFETIME_MS = 30_000;
-const TCP_MAX_UNREAD = 256 * 1024;
-const TCP_MAX_BUFFER = 66_000;
+/** A query is one question and an OPT record; anything this long is not one. */
+const TCP_MAX_QUERY = 4096;
 
 export async function startDnsServer(options: DnsServerOptions) {
 	const log = options.log ?? console.log;
@@ -155,42 +159,62 @@ export async function startDnsServer(options: DnsServerOptions) {
 	// the answers that validating resolvers get when they retry over TCP. One
 	// network gets at most a tenth of either.
 	const udpSign = createSignBudget(options.signRate);
-	const tcpLimits = createTcpLimits({ rate: options.rate, signRate: options.signRate });
+	const tcpLimits = createTcpLimits({ rate: options.rate, signRate: options.signRate, maxConnections: options.tcp?.maxConnections });
+	const firstQueryMs = options.tcp?.firstQueryMs ?? TCP_FIRST_QUERY_MS;
 	for (const timer of timers) timer.unref();
 
 	function serveTcp(socket: net.Socket) {
 		const address = socket.remoteAddress ?? '';
-		const end = tcpLimits.connect(address);
-		if (!end) return socket.destroy();
-		socket.once('close', end);
+		let buffer: Buffer = Buffer.alloc(0);
+		let answered = 0;
+		let draining = false;
+		const connection = tcpLimits.connect(address, {
+			idle: () => buffer.length === 0 && socket.writableLength === 0,
+			close: () => socket.destroy()
+		});
+		if (!connection) return socket.destroy();
+		socket.once('close', connection.end);
 		const canSign = () => tcpLimits.canSign(address);
 		socket.on('error', () => socket.destroy());
 		socket.setTimeout(TCP_IDLE_MS, () => socket.destroy());
 		const lifetime = setTimeout(() => socket.destroy(), TCP_LIFETIME_MS);
-		socket.once('close', () => clearTimeout(lifetime));
+		const firstQuery = setTimeout(() => socket.destroy(), firstQueryMs);
+		socket.once('close', () => { clearTimeout(lifetime); clearTimeout(firstQuery); });
 
-		let buffer = Buffer.alloc(0);
-		let answered = 0;
-		socket.on('data', (chunk: Buffer) => {
+		const work = () => {
 			try {
-				buffer = Buffer.concat([buffer, chunk]);
-				if (buffer.length > TCP_MAX_BUFFER) return socket.destroy();
-				while (buffer.length >= 2 && buffer.length >= 2 + buffer.readUInt16BE(0)) {
+				while (!draining && buffer.length >= 2) {
 					const size = buffer.readUInt16BE(0);
+					if (size > TCP_MAX_QUERY) return socket.destroy();
+					if (buffer.length < 2 + size) return;
+					clearTimeout(firstQuery);
 					if (!tcpLimits.query(address)) return socket.destroy();
 					const reply = handleMessage(buffer.subarray(2, 2 + size), 'tcp', current(), canSign, options.zones);
 					buffer = buffer.subarray(2 + size);
 					answered += 1;
 					if (!reply || answered > TCP_MAX_QUERIES) return socket.destroy();
+					connection.touch();
 					const framed = Buffer.alloc(2 + reply.length);
 					framed.writeUInt16BE(reply.length, 0);
 					framed.set(reply, 2);
-					socket.write(framed);
-					if (socket.writableLength > TCP_MAX_UNREAD) return socket.destroy();
+					if (!socket.write(framed)) {
+						// Read nothing more until the client has taken the answers.
+						draining = true;
+						socket.pause();
+						socket.once('drain', () => {
+							draining = false;
+							socket.resume();
+							work();
+						});
+					}
 				}
 			} catch {
 				socket.destroy();
 			}
+		};
+		socket.on('data', (chunk: Buffer) => {
+			buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+			work();
 		});
 	}
 
@@ -226,7 +250,6 @@ export async function startDnsServer(options: DnsServerOptions) {
 			udp.on('error', (error) => logError('socket', `DNS UDP ${address}: ${error.message}`));
 
 			const tcp = net.createServer(serveTcp);
-			tcp.maxConnections = TCP_MAX_CONNECTIONS;
 			await new Promise<void>((resolve, reject) => {
 				tcp.once('error', reject);
 				tcp.listen(options.port, address, () => { tcp.off('error', reject); resolve(); });

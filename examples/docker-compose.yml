@@ -20,6 +20,9 @@ services:
       # DNS on port 53 of the host, UDP and TCP. If the host's own resolver
       # already listens on port 53, bind to the public address instead,
       # e.g. "192.0.2.10:53:5300/udp".
+      # On a Docker network without IPv6, IPv6 clients reach the server through
+      # docker-proxy from one address, so they all share one rate limit. For
+      # public DNS, use host networking (network_mode: host) instead.
       - "53:5300/udp"
       - "53:5300/tcp"
       # The API for a reverse proxy on the same host.

@@ -60,6 +60,7 @@ async function main(args: string[]) {
 			nameservers: dns.nameservers,
 			hostmaster: dns.hostmaster,
 			rate: dns.rate,
+			slip: dns.slip,
 			signRate: dns.signRate,
 			signer,
 			standbyKeys: standby ? [standby.dnskey] : []

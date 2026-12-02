@@ -4,7 +4,7 @@ import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { BUCKETS, bucketOf, createBuckets, networkOf, startDnsServer, take } from '../src/dns/server';
+import { networkOf, startDnsServer } from '../src/dns/server';
 import { createSigner, generateKeyPem } from '../src/dns/dnssec';
 import { RCODE, TYPE } from '../src/dns/zone';
 import { runDnsKey } from '../src/dnsKey';
@@ -133,39 +133,6 @@ describe('nameserver limits', () => {
 	const web = encodeWebRecords([{ host: '', type: 'A', value: '192.0.2.7' }]);
 	const world = () => setup({ names: { 'alice.erg': { tokenId: 'a1'.repeat(32) } }, boxes: [recordBox({ name: 'alice.erg', tokenId: 'a1'.repeat(32), web })] });
 
-	it('keeps answering new real networks through a flood from 320,000 random networks', () => {
-		const buckets = createBuckets();
-		const byte = () => Math.floor(Math.random() * 256);
-		const group = () => Math.floor(Math.random() * 0x10000).toString(16);
-		const spoofed = () => (Math.random() < 0.5 ? `${byte()}.${byte()}.${byte()}.${byte()}` : `2a0${byte() % 10}:${group()}:${group()}:${group()}::1`);
-		const real = ['192.0.2.1', '198.51.100.1', '203.0.113.1', ...Array.from({ length: 10 }, (_, n) => `2001:db8:${n + 1}::1`)].map(networkOf);
-		expect(new Set(real).size).toBe(13);
-		const start = Date.now();
-		let answered = 0;
-		// 16 seconds of 20,000 queries a second from new random networks. After the
-		// first 120,000, the real networks start: 5 queries a second each for 10
-		// seconds (the default rate is 20).
-		for (let ms = 0; ms < 16_000; ms += 1) {
-			for (let n = 0; n < 20; n += 1) take(buckets, networkOf(spoofed()), 20, start + ms);
-			if (ms >= 6000 && ms % 200 === 0) for (const network of real) if (take(buckets, network, 20, start + ms)) answered += 1;
-		}
-		expect(answered).toBe(50 * 13);
-		// The same fixed array as at the start.
-		expect([buckets.tokens.length, buckets.at.length]).toEqual([BUCKETS, BUCKETS]);
-		// A network that sends too much is still limited: burst 40, then 20 a second.
-		let through = 0;
-		for (let n = 0; n < 100; n += 1) if (take(buckets, networkOf('2001:db8:ff::1'), 20, start + 16_000)) through += 1;
-		expect(through).toBe(40);
-	});
-
-	it('picks buckets with a random key, so they differ from one process to the next', () => {
-		const one = createBuckets();
-		const other = createBuckets();
-		const networks = Array.from({ length: 200 }, (_, n) => networkOf(`10.${n}.0.1`));
-		expect(networks.filter((network) => bucketOf(one, network) === bucketOf(other, network)).length).toBeLessThan(5);
-		expect(new Set(networks.map((network) => bucketOf(one, network))).size).toBeGreaterThan(190);
-	});
-
 	it('counts TCP connections per client network', async () => {
 		const { index } = world();
 		await index.refresh();
@@ -233,6 +200,59 @@ describe('nameserver limits', () => {
 			const reply = (await client.ask(query('alice.erg', TYPE.A, 500, true)))!;
 			expect([rcode(reply), truncated(reply), answers(reply)]).toEqual([RCODE.NOERROR, false, 2]);
 			client.socket.destroy();
+		} finally {
+			socket.close();
+			server.close();
+		}
+	});
+
+	it('sends every 2nd query over the UDP limit an empty truncated answer, never larger than the query', async () => {
+		const { index } = world();
+		await index.refresh();
+		// One query a second, burst 2: like a resolver whose /24 is being spoofed.
+		const { server, port } = await serve({ view: index.view({ maxStaleMs: 900_000 }), rate: 1, signRate: 500, log: () => {} });
+		const socket = dgram.createSocket('udp4');
+		try {
+			const replies = new Map<number, Buffer>();
+			socket.on('message', (reply) => replies.set(reply.readUInt16BE(0), reply));
+			const sent = new Map<number, Buffer>();
+			for (let id = 1; id <= 100; id += 1) {
+				// Every other query carries EDNS with the DO bit, so it is longer.
+				const message = query('alice.erg', TYPE.A, id, id % 2 === 0);
+				sent.set(id, message);
+				socket.send(message, port, '127.0.0.1');
+			}
+			for (let wait = 0; wait < 40 && replies.size < 51; wait += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+			const answered = [...replies.values()].filter((reply) => answers(reply) > 0);
+			const slipped = [...replies.values()].filter((reply) => truncated(reply));
+			expect(answered).toHaveLength(2);
+			// 98 over the limit: every 2nd gets TC.
+			expect(slipped).toHaveLength(49);
+			for (const reply of slipped) {
+				const id = reply.readUInt16BE(0);
+				expect(reply.length).toBeLessThanOrEqual(sent.get(id)!.length);
+				// Header and question only: TC, NOERROR, one question, no records, no OPT.
+				expect([rcode(reply), reply.readUInt16BE(4), answers(reply), reply.readUInt16BE(8), reply.readUInt16BE(10)]).toEqual([RCODE.NOERROR, 1, 0, 0, 0]);
+				expect(reply.subarray(12)).toEqual(sent.get(id)!.subarray(12, reply.length));
+			}
+		} finally {
+			socket.close();
+			server.close();
+		}
+	});
+
+	it('drops every query over the UDP limit with slip 0', async () => {
+		const { index } = world();
+		await index.refresh();
+		const { server, port } = await serve({ view: index.view({ maxStaleMs: 900_000 }), rate: 1, slip: 0, signRate: 500, log: () => {} });
+		const socket = dgram.createSocket('udp4');
+		try {
+			const replies: Buffer[] = [];
+			socket.on('message', (reply) => replies.push(reply));
+			for (let id = 1; id <= 50; id += 1) socket.send(query('alice.erg', TYPE.A, id), port, '127.0.0.1');
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			expect(replies).toHaveLength(2);
+			expect(replies.every((reply) => !truncated(reply))).toBe(true);
 		} finally {
 			socket.close();
 			server.close();

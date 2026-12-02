@@ -21,6 +21,7 @@ export type Settings = {
 		hostmaster: string;
 		maxStaleSeconds: number;
 		rate: number;
+		slip: number;
 		signRate: number;
 		keyFile?: string;
 		standbyKeyFile?: string;
@@ -93,6 +94,7 @@ export function readSettings(env: Env, args: string[] = []): Settings {
 		hostmaster,
 		maxStaleSeconds: number(env, 'MEW_NAMES_DNS_MAX_STALE', 900, { min: 1 }),
 		rate: number(env, 'MEW_NAMES_DNS_RATE', 20, { min: 1 }),
+		slip: number(env, 'MEW_NAMES_DNS_SLIP', 2, { min: 0, max: 10 }),
 		signRate: number(env, 'MEW_NAMES_DNS_SIGN_RATE', 500, { min: 1 }),
 		keyFile: env.MEW_NAMES_DNS_KEY_FILE?.trim() || undefined,
 		standbyKeyFile: env.MEW_NAMES_DNS_STANDBY_KEY_FILE?.trim() || undefined,

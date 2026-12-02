@@ -18,7 +18,8 @@ describe('settings', () => {
 		const settings = readSettings({ ...DNS, MEW_NAMES_EXPLORER_URL: 'https://explorer.example.com/api/v1' });
 		expect(settings.services).toEqual(['dns', 'api']);
 		expect(settings.chain).toEqual({ node: 'http://127.0.0.1:9053', explorer: 'https://explorer.example.com/api/v1' });
-		expect(settings.dns).toMatchObject({ listen: ['127.0.0.1'], port: 5300, zones: ['erg', 'ergo'], nameservers: ['ns1.example.com', 'ns2.example.com'], hostmaster: 'hostmaster.example.com', maxStaleSeconds: 900, rate: 20, signRate: 500, signed: false });
+		expect(settings.dns).toMatchObject({ listen: ['127.0.0.1'], port: 5300, zones: ['erg', 'ergo'], nameservers: ['ns1.example.com', 'ns2.example.com'], hostmaster: 'hostmaster.example.com', maxStaleSeconds: 900, rate: 20, slip: 2, signRate: 500, signed: false });
+		expect(readSettings({ ...DNS, MEW_NAMES_DNS_SLIP: '0' }).dns.slip).toBe(0);
 	});
 
 	it('takes --services over the environment', () => {
@@ -31,6 +32,8 @@ describe('settings', () => {
 		expect(() => readSettings({ ...DNS, MEW_NAMES_NODE_URL: 'ftp://node' })).toThrow('http or https');
 		expect(() => readSettings({ ...DNS, MEW_NAMES_NODE_URL: 'https://user:secret@node.example.com' })).toThrow('user name or password');
 		expect(() => readSettings({ ...DNS, MEW_NAMES_DNS_PORT: '70000' })).toThrow('MEW_NAMES_DNS_PORT');
+		expect(() => readSettings({ ...DNS, MEW_NAMES_DNS_SLIP: '11' })).toThrow('MEW_NAMES_DNS_SLIP');
+		expect(() => readSettings({ ...DNS, MEW_NAMES_DNS_SLIP: '1.5' })).toThrow('MEW_NAMES_DNS_SLIP');
 		expect(() => readSettings({ ...DNS, MEW_NAMES_POLL: '0' })).toThrow('MEW_NAMES_POLL');
 		expect(() => readSettings({ ...DNS, MEW_NAMES_REGISTRY_NFT_ID: 'abc' })).toThrow('64 hex');
 		expect(() => readSettings({ ...DNS, MEW_NAMES_DNS_NAMESERVERS: 'not a host' })).toThrow('not a host name');

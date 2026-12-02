@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createPublicKey, verify } from 'node:crypto';
-import { addressRecords, buildResponse, handleMessage, outsideTargets, parseQuery, RCODE, RECORD_TTL, resolve, signAnswer, TYPE, writeName, type ResourceRecord, type Signer, type ZoneData } from '../src/dns/zone';
+import { addressRecords, buildResponse, handleMessage, outsideTargets, parseQuery, RCODE, RECORD_TTL, resolve, signAnswer, slipResponse, TYPE, writeName, type ResourceRecord, type Signer, type ZoneData } from '../src/dns/zone';
 import { createSigner, dsRecord, generateKeyPem, keyTag } from '../src/dns/dnssec';
 import type { WebRecord } from '../src/names/webRecords';
 
@@ -406,5 +406,19 @@ describe('DNSSEC', () => {
 		expect(next.reduce((size, label) => size + label.length + 1, 1)).toBeLessThanOrEqual(255);
 		expect(valid([long], secure(longest, TYPE.A).authority.find((record) => record.type === TYPE.RRSIG && record.data[1] === TYPE.NSEC)!)).toBe(true);
 	});
-});
 
+	it('makes the slip answer from the header and question only, never larger than the query', () => {
+		for (const message of [query('alice.erg', TYPE.A), query('alice.erg', TYPE.AAAA, { edns: 1232, id: 7 }), query('x.example.com', TYPE.TXT, { flags: 0 })]) {
+			const reply = slipResponse(message)!;
+			expect(reply.length).toBeLessThanOrEqual(message.length);
+			const sent = header(message);
+			expect(header(reply)).toEqual({ id: sent.id, qr: true, aa: false, tc: true, rd: sent.rd, rcode: RCODE.NOERROR, an: 0, ns: 0, ar: 0 });
+			expect(parseQuery(reply.map((byte, n) => (n === 2 ? byte & 0x7f : byte)))?.question).toEqual(parseQuery(message)?.question);
+		}
+		// Nothing for a response, a short message, a bad question or another opcode.
+		const response = query('alice.erg', TYPE.A, { flags: 0x8000 });
+		for (const message of [response, Uint8Array.from([1, 2, 3]), query('bad\x00name.erg', TYPE.A), query('alice.erg', TYPE.A, { flags: 0x2800 })]) {
+			expect(slipResponse(message)).toBeNull();
+		}
+	});
+});

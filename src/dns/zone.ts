@@ -178,6 +178,25 @@ export function errorResponse(id: number, rcode: number, question?: Question): U
 }
 
 /**
+ * The answer for a UDP query over the rate limit that is sent one anyway: the
+ * header and the question, truncated (TC), nothing else, so the client retries
+ * over TCP. Never larger than the query. Null when the message is not a
+ * standard query with one question.
+ */
+export function slipResponse(message: Uint8Array): Uint8Array | null {
+	let query: Query | null;
+	try {
+		query = parseQuery(message);
+	} catch {
+		return null;
+	}
+	if (!query) return null;
+	const question = [...writeName(query.question.name), ...u16(query.question.type), ...u16(query.question.class)];
+	const reply = Uint8Array.from([...u16(query.id), 0x80 | 0x02 | (query.rd ? 0x01 : 0), 0, ...u16(1), 0, 0, 0, 0, 0, 0, ...question]);
+	return reply.length <= message.length ? reply : null;
+}
+
+/**
  * Builds the answer message. Over UDP a message larger than the client's
  * limit is replaced by a truncated (TC) one, so the client retries over TCP.
  * `limit` overrides the size limit (0 always truncates).

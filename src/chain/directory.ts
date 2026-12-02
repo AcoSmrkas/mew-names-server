@@ -195,10 +195,13 @@ export function createV6Directory(config: DirectoryConfig) {
 	/**
 	 * The operations up to `tip`, continuing from `base` where it is an ancestor:
 	 * only the new registrations are applied to its tree, each checked against
-	 * the digest of the registrar box it created. `fromGenesis`: `base` was not an
-	 * ancestor, so the history was read and the tree built from the start.
+	 * the digest of the registrar box it created. A walk back that meets a
+	 * registration `base` already holds (the live box is older than `base`'s, or
+	 * on another branch after a reorganisation) goes on from there, without
+	 * reading back to genesis. `continued`: the walk reached `base`'s own box,
+	 * so the live box is not older than it.
 	 */
-	async function rebuild(base: { state: DirectoryState; tree: RegistryTree | null }, tip: Box): Promise<Synced & { fromGenesis: boolean }> {
+	async function rebuild(base: { state: DirectoryState; tree: RegistryTree | null }, tip: Box): Promise<Synced & { continued: boolean }> {
 		const live = String(register(tip, 5)).toLowerCase();
 		const saved = base.state;
 		let tree = base.tree;
@@ -212,7 +215,7 @@ export function createV6Directory(config: DirectoryConfig) {
 		if (tip.boxId === saved.tipBoxId) {
 			// Never trust a saved copy alone: its tree must be the live one. (For the
 			// tree in memory this is one comparison: nothing is replayed.)
-			if (treeConstant(proverAt(tree).digest()) === live) return { state: saved, tree, fromGenesis: false };
+			if (treeConstant(proverAt(tree).digest()) === live) return { state: saved, tree, continued: true };
 			throw new CacheMismatch('it does not rebuild the live registrar');
 		}
 
@@ -220,8 +223,21 @@ export function createV6Directory(config: DirectoryConfig) {
 		let boxId = tip.boxId;
 		let transactionId = tip.transactionId;
 		let reachedGenesis = false;
-		while (boxId !== saved.tipBoxId) {
+		let continued = false;
+		// base's registrations by transaction, and how many of them the live box's history keeps.
+		const knownAt = new Map(saved.operations.map((operation, n) => [operation.transactionId, n]));
+		let kept = saved.operations.length;
+		for (;;) {
+			if (boxId === saved.tipBoxId) {
+				continued = true;
+				break;
+			}
 			if (!transactionId) throw new Error(`No creating transaction for V6 registrar box ${boxId}.`);
+			const at = knownAt.get(transactionId);
+			if (at !== undefined) {
+				kept = at + 1;
+				break;
+			}
 			const transaction = await source.transaction(transactionId);
 			const created = transaction.outputs?.[0];
 			if (created?.boxId !== boxId || !holdsRegistry(created)) throw new Error(`Unexpected V6 registrar transaction ${transactionId}.`);
@@ -244,12 +260,17 @@ export function createV6Directory(config: DirectoryConfig) {
 			transactionId = previous.outputTransactionId;
 		}
 
-		// A saved tip that is not an ancestor of the live box (a reorg, or a
-		// different registry) means the cache is stale: rebuild from genesis.
+		// A saved tip that shares no registration with the live box's history (a
+		// deep reorg, or a different registry): rebuild from genesis.
 		const mismatch = (message: string) => Object.assign(new DigestMismatch(message), { whole: reachedGenesis });
-		const operations: Operation[] = reachedGenesis ? [] : [...saved.operations];
-		// A new prover over the base tree: the base stays as it was if this fails.
-		const prover = reachedGenesis ? new BatchAVLProver(32, 32) : proverAt(tree);
+		const operations: Operation[] = reachedGenesis ? [] : saved.operations.slice(0, kept);
+		// A new prover over the base tree (or the part of it the live box keeps): the base stays as it was if this fails.
+		let prover: BatchAVLProver;
+		try {
+			prover = reachedGenesis ? new BatchAVLProver(32, 32) : kept === saved.operations.length ? proverAt(tree) : replay(operations);
+		} catch (error) {
+			throw new CacheMismatch((error as Error).message);
+		}
 		const known = new Set(operations.map((operation) => operation.name));
 		found.reverse();
 		for (let n = 0; n < found.length; n += 1) {
@@ -269,17 +290,18 @@ export function createV6Directory(config: DirectoryConfig) {
 			}
 		}
 		if (treeConstant(prover.digest()) !== live) throw mismatch('Rebuilt V6 directory does not match the live registrar.');
-		return { state: { version: STATE_VERSION, tipBoxId: tip.boxId, operations }, tree: treeOf(prover), fromGenesis: reachedGenesis };
+		return { state: { version: STATE_VERSION, tipBoxId: tip.boxId, operations }, tree: treeOf(prover), continued };
 	}
 
 	/**
-	 * A history read from the start that is the start of the synced one (or all
-	 * of it) belongs to a registrar box that is not newer than the synced box:
-	 * one the index still lists after it was spent, or the box before a block
-	 * that was replaced. Such a box is refused until the chain moves past it.
+	 * A live box whose history is the start of the synced one (or all of it)
+	 * is not newer than the synced box: one the index still lists after it was
+	 * spent, or the box before a block that was replaced. Without a node such a
+	 * box is refused until the chain moves past it. With a node it is taken:
+	 * the node's UTXO set holds it, so a reorganisation dropped the newer one.
 	 */
-	function olderThanSynced(next: { state: DirectoryState; fromGenesis: boolean }) {
-		if (!synced || !next.fromGenesis || next.state.tipBoxId === synced.state.tipBoxId) return false;
+	function olderThanSynced(next: { state: DirectoryState; continued: boolean }) {
+		if (!synced || next.continued || next.state.tipBoxId === synced.state.tipBoxId) return false;
 		const done = synced.state.operations;
 		return next.state.operations.length <= done.length && next.state.operations.every((operation, n) => operation.name === done[n].name && operation.value === done[n].value && operation.transactionId === done[n].transactionId);
 	}
@@ -292,7 +314,7 @@ export function createV6Directory(config: DirectoryConfig) {
 		// on a digest: wait for a new box, or for FULL_READ_RETRY_MS, before reading
 		// it all again.
 		if (wholeReadFailed?.tipBoxId === tip.boxId && now() - wholeReadFailed.at < FULL_READ_RETRY_MS) throw wholeReadFailed.error;
-		let next: Synced & { fromGenesis: boolean };
+		let next: Synced & { continued: boolean };
 		try {
 			next = await rebuild(base, tip);
 		} catch (error) {
@@ -322,7 +344,10 @@ export function createV6Directory(config: DirectoryConfig) {
 		}
 		fullReadFailedAt = -Infinity;
 		wholeReadFailed = null;
-		if (olderThanSynced(next)) throw new Error(`The V6 registrar box ${tip.boxId} is older than the one already synced (${synced!.state.tipBoxId}).`);
+		if (olderThanSynced(next)) {
+			if (!source.hasNode) throw new Error(`The V6 registrar box ${tip.boxId} is older than the one already synced (${synced!.state.tipBoxId}).`);
+			log(`V6 directory: the node holds registrar box ${tip.boxId}, older than ${synced!.state.tipBoxId}; a reorganisation dropped the newer one.`);
+		}
 		const { state, tree } = next;
 		synced = { state, tree };
 		if (state === saved && !savePending) return { state, tip, tree };

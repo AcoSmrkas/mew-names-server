@@ -351,13 +351,16 @@ describe('V6 directory tree in memory', () => {
 		}
 	});
 
-	it('builds the tree again from genesis after a reorganisation, then goes on from it', async () => {
+	it('builds the tree again from the last shared registration after a reorganisation, then goes on from it', async () => {
 		const shared: Step[] = [{ name: 'taken.erg', nft: TAKEN }];
 		const run = scenario([...shared, { name: 'alive.erg', nft: ALIVE }]);
 		const before = await run.directory.sync();
 		// The block with alive.erg's registration is replaced by one with another registration.
 		run.grow([...shared, { name: 'again.erg', nft: AGAIN }], { forkAt: 1 });
+		const forked = run.transactionReads();
 		const after = await run.directory.sync();
+		// Back to taken.erg's registration, which the synced history holds: not to genesis.
+		expect(run.transactionReads() - forked).toBe(1);
 		expect(after.tip.boxId).not.toBe(before.tip.boxId);
 		expect(ops(after.state)).toEqual(['Insert taken.erg', 'Insert again.erg']);
 		expect(lookupProver(after.tree)('alive.erg')).toBe(lookupProver(after.state.operations)('alive.erg'));
@@ -376,11 +379,13 @@ describe('V6 directory against a stale box index', () => {
 		const before = registrarHistory([{ name: 'taken.erg', nft: TAKEN }]);
 		let history = newer;
 		let listed = [newer.tip];
+		let reads = 0;
 		const fetchImpl = async (url: string) => {
 			const utxo = url.match(/^node\/utxo\/byId\/([0-9a-f]{64})$/)?.[1];
 			if (utxo) return utxo === history.tip.boxId ? ok({ boxId: utxo }) : missing();
 			const path = url.slice('explorer'.length);
 			if (path.startsWith(`/boxes/unspent/byTokenId/${REGISTRY_NFT}`)) return ok({ items: listed });
+			reads += 1;
 			const tx = history.transactions[path.replace('/transactions/', '')];
 			return tx ? ok(tx) : missing();
 		};
@@ -393,7 +398,7 @@ describe('V6 directory against a stale box index', () => {
 			save: async (state) => { saved = state; saves.push(state); },
 			log: () => {}
 		});
-		return { directory, older, newer, before, saves, getSaved: () => saved, list: (...boxes: { boxId: string }[]) => { listed = boxes as typeof listed; }, chain: (next: typeof history) => { history = next; } };
+		return { directory, older, newer, before, saves, reads: () => reads, getSaved: () => saved, list: (...boxes: { boxId: string }[]) => { listed = boxes as typeof listed; }, chain: (next: typeof history) => { history = next; } };
 	}
 
 	it('with a node, takes only the listed registrar box the node holds unspent', async () => {
@@ -408,16 +413,42 @@ describe('V6 directory against a stale box index', () => {
 		expect(getSaved()).toBe(synced);
 	});
 
+	it('with a node, follows a reorganisation back to an older registrar box, and forward again', async () => {
+		const { directory, older, newer, list, chain, getSaved, reads } = stale({ node: true });
+		expect(ops((await directory.sync()).state)).toEqual(['Insert taken.erg', 'Insert alive.erg']);
+		// A reorganisation drops alive.erg's registration: the node holds the box before it.
+		chain(older);
+		list(older.tip);
+		for (let poll = 0; poll < 3; poll += 1) {
+			const start = reads();
+			const back = await directory.sync();
+			expect(back.tip.boxId).toBe(older.tip.boxId);
+			expect(ops(back.state)).toEqual(['Insert taken.erg']);
+			expect(lookupProver(back.tree)('alive.erg')).toBe(lookupProver(back.state.operations)('alive.erg'));
+			expect(reads() - start).toBeLessThanOrEqual(2);
+		}
+		expect(getSaved().tipBoxId).toBe(older.tip.boxId);
+		// The registration is mined again.
+		chain(newer);
+		list(newer.tip);
+		const start = reads();
+		expect(ops((await directory.sync()).state)).toEqual(['Insert taken.erg', 'Insert alive.erg']);
+		expect(reads() - start).toBe(1);
+	});
+
 	it('without a node, refuses two listed registrar boxes, and a box older than the one synced', async () => {
-		const { directory, older, newer, before, list, chain, getSaved, saves } = stale({ node: false });
+		const { directory, older, newer, before, list, chain, getSaved, saves, reads } = stale({ node: false });
 		await directory.sync();
 		const synced = getSaved();
 		list(older.tip, newer.tip);
 		await expect(directory.sync()).rejects.toThrow('lists 2 V6 registrar boxes');
-		// The box after taken.erg's refresh, and the one before it: neither moves the directory back.
+		// The box after taken.erg's refresh, and the one before it: neither moves the directory back,
+		// and neither costs a read of the whole history.
 		for (const box of [older.tip, before.tip]) {
 			list(box);
+			const start = reads();
 			await expect(directory.sync()).rejects.toThrow('older than the one already synced');
+			expect(reads() - start).toBeLessThanOrEqual(1);
 		}
 		expect(saves).toEqual([synced]);
 		// The chain moves on past the synced box: syncs work again.

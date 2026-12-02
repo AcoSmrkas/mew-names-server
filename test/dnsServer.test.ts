@@ -1,9 +1,9 @@
 import dgram from 'node:dgram';
 import net from 'node:net';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { networkOf, startDnsServer } from '../src/dns/server';
 import { createSigner, generateKeyPem } from '../src/dns/dnssec';
 import { RCODE, TYPE } from '../src/dns/zone';
@@ -22,7 +22,7 @@ const answers = (reply: Buffer) => reply.readUInt16BE(6);
 const truncated = (reply: Buffer) => Boolean(reply.readUInt16BE(2) & 0x0200);
 
 /** Starts a nameserver on a free port. */
-async function serve(options: Omit<Parameters<typeof startDnsServer>[0], 'listen' | 'port' | 'zones' | 'nameservers' | 'hostmaster'>) {
+async function serve(options: Omit<Parameters<typeof startDnsServer>[0], 'listen' | 'port' | 'zones' | 'nameservers' | 'hostmaster'> & { listen?: string[] }) {
 	for (let attempt = 0; attempt < 5; attempt += 1) {
 		const port = 20_000 + Math.floor(Math.random() * 30_000);
 		try {
@@ -126,6 +126,21 @@ describe('nameserver over UDP and TCP', () => {
 		expect(networkOf('192.0.2.77')).toBe('192.0.2');
 		expect(networkOf('::ffff:192.0.2.77')).toBe('192.0.2');
 		expect(networkOf('2001:db8:1:23ff::1')).toBe('2001:0db8:0001:23');
+	});
+
+	const ipv6Loopback = Object.values(networkInterfaces()).flat().some((entry) => entry?.address === '::1');
+	it.skipIf(!ipv6Loopback)('listens on IPv6 addresses for IPv6 only, so `::` and `0.0.0.0` can be listed together', async () => {
+		const udp = vi.spyOn(dgram, 'createSocket');
+		const tcp = vi.spyOn(net.Server.prototype, 'listen');
+		try {
+			const { server } = await serve({ listen: ['::1'], view: index.view({ maxStaleMs: 900_000 }), rate: 1000, signRate: 500, log: () => {} });
+			server.close();
+			expect(udp.mock.calls.at(-1)?.[0]).toEqual({ type: 'udp6', ipv6Only: true });
+			expect(tcp.mock.calls.at(-1)?.[0]).toMatchObject({ host: '::1', ipv6Only: true });
+		} finally {
+			udp.mockRestore();
+			tcp.mockRestore();
+		}
 	});
 });
 

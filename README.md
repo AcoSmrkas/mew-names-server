@@ -122,7 +122,7 @@ All settings come from environment variables. [.env.example](.env.example) lists
 | --- | --- | --- |
 | `MEW_NAMES_DNS_NAMESERVERS` | none (required) | The NS names of the zones, comma-separated. The first is the SOA primary. |
 | `MEW_NAMES_DNS_HOSTMASTER` | none (required) | The SOA contact, such as `hostmaster.example.com` (an `@` is accepted) |
-| `MEW_NAMES_DNS_LISTEN` | `127.0.0.1` | Addresses to listen on, comma-separated |
+| `MEW_NAMES_DNS_LISTEN` | `127.0.0.1` | Addresses to listen on, comma-separated. `::` takes IPv6 only: list `0.0.0.0,::` for both |
 | `MEW_NAMES_DNS_PORT` | `5300` | UDP and TCP port |
 | `MEW_NAMES_DNS_ZONES` | `erg,ergo` | Zones to answer |
 | `MEW_NAMES_DNS_MAX_STALE` | `900` | Seconds to keep answering after the chain could not be read; then SERVFAIL |

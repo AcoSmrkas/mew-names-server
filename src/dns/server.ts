@@ -226,7 +226,10 @@ export async function startDnsServer(options: DnsServerOptions) {
 	};
 	try {
 		for (const address of options.listen) {
-			const udp = dgram.createSocket(net.isIPv6(address) ? 'udp6' : 'udp4');
+			// `::` takes IPv6 only, so `0.0.0.0` and `::` can be listed together and
+			// IPv4 clients never arrive as mapped addresses.
+			const ipv6 = net.isIPv6(address);
+			const udp = dgram.createSocket(ipv6 ? { type: 'udp6', ipv6Only: true } : { type: 'udp4' });
 			udp.on('message', (message, remote) => {
 				// A datagram from port 0 cannot be answered (send would throw). Nothing
 				// a client sends may take the process down.
@@ -252,7 +255,7 @@ export async function startDnsServer(options: DnsServerOptions) {
 			const tcp = net.createServer(serveTcp);
 			await new Promise<void>((resolve, reject) => {
 				tcp.once('error', reject);
-				tcp.listen(options.port, address, () => { tcp.off('error', reject); resolve(); });
+				tcp.listen({ port: options.port, host: address, ipv6Only: ipv6 }, () => { tcp.off('error', reject); resolve(); });
 			});
 			servers.push(tcp);
 			tcp.on('error', (error) => logError('socket', `DNS TCP ${address}: ${error.message}`));

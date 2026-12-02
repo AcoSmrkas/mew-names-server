@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createV6Directory, emptyState, lookupProver, nameKey, replay, type DirectoryState, type Operation } from '../src/chain/directory';
+import { createV6Directory, emptyState, FULL_READ_RETRY_MS, lookupProver, nameKey, replay, type DirectoryState, type Operation } from '../src/chain/directory';
 import { createChainSource } from '../src/chain/source';
 import { fileStore } from '../src/chain/sync';
 import { RECORD_TREE, REGISTRAR_TREE } from '../src/config';
@@ -13,7 +13,7 @@ const TAKEN = '6f'.repeat(32);
 const ALIVE = '7a'.repeat(32);
 const AGAIN = '7b'.repeat(32);
 
-function scenario(steps: Step[], options: { corruptAt?: number; saveFails?: () => boolean } = {}) {
+function scenario(steps: Step[], options: { corruptAt?: number; saveFails?: () => boolean; now?: () => number } = {}) {
 	let history = registrarHistory(steps, options);
 	let registryLookups = 0;
 	let transactionReads = 0;
@@ -40,7 +40,8 @@ function scenario(steps: Step[], options: { corruptAt?: number; saveFails?: () =
 			if (options.saveFails?.()) throw new Error('read-only file system');
 			saved = state;
 		},
-		log: (line) => lines.push(line)
+		log: (line) => lines.push(line),
+		now: options.now
 	});
 	return {
 		directory,
@@ -50,7 +51,7 @@ function scenario(steps: Step[], options: { corruptAt?: number; saveFails?: () =
 		registryLookups: () => registryLookups,
 		transactionReads: () => transactionReads,
 		/** Replaces the chain's history (for example, with one more registration). */
-		grow: (next: Step[]) => { history = registrarHistory(next); }
+		grow: (next: Step[], change: { corruptAt?: number } = {}) => { history = registrarHistory(next, change); }
 	};
 }
 const ops = (state: DirectoryState) => state.operations.map((operation) => `${operation.op} ${operation.name}`);
@@ -128,6 +129,60 @@ describe('V6 directory', () => {
 		expect(ops(state)).toEqual(['Insert taken.erg', 'Insert alive.erg']);
 		expect(state.operations[0].value).toBe(TAKEN);
 		expect(lines).toHaveLength(1);
+	});
+
+	it('reads the whole history again once while the source gives digests that do not match, not at every poll', async () => {
+		let clock = 1_000_000;
+		const first: Step[] = [{ name: 'taken.erg', nft: TAKEN }];
+		const { directory, grow, getSaved, transactionReads, lines } = scenario(first, { now: () => clock });
+		await directory.sync();
+		const cached = getSaved();
+		// The source now reports a registration whose digest does not match.
+		grow([...first, { name: 'alive.erg', nft: ALIVE }], { corruptAt: 1 });
+		let before = transactionReads();
+		await expect(directory.sync()).rejects.toThrow('diverges');
+		// The new transaction from the saved copy, then all three from the start.
+		expect(transactionReads() - before).toBe(1 + 3);
+		expect(lines).toHaveLength(1);
+		// Later polls start from the saved copy and read only the new transaction.
+		before = transactionReads();
+		for (let poll = 0; poll < 5; poll += 1) {
+			clock += 10_000;
+			await expect(directory.sync()).rejects.toThrow('diverges');
+		}
+		expect(transactionReads() - before).toBe(5);
+		expect(lines).toHaveLength(1);
+		expect(getSaved()).toEqual(cached);
+		// After FULL_READ_RETRY_MS it reads everything once more.
+		clock += FULL_READ_RETRY_MS;
+		before = transactionReads();
+		await expect(directory.sync()).rejects.toThrow('diverges');
+		expect(transactionReads() - before).toBe(1 + 3);
+		expect(lines).toHaveLength(2);
+		// Once the source agrees with the registrar again, the saved copy carries on.
+		grow([...first, { name: 'alive.erg', nft: ALIVE }]);
+		before = transactionReads();
+		expect(ops((await directory.sync()).state)).toEqual(['Insert taken.erg', 'Insert alive.erg']);
+		expect(transactionReads() - before).toBe(1);
+		expect(lines).toHaveLength(2);
+	});
+
+	it('reads the whole history again at once after a sync that worked', async () => {
+		let clock = 1_000_000;
+		const first: Step[] = [{ name: 'taken.erg', nft: TAKEN }];
+		const { directory, grow, getSaved, setSaved, transactionReads, lines } = scenario(first, { now: () => clock });
+		await directory.sync();
+		grow([...first, { name: 'alive.erg', nft: ALIVE }], { corruptAt: 1 });
+		await expect(directory.sync()).rejects.toThrow('diverges');
+		grow([...first, { name: 'alive.erg', nft: ALIVE }]);
+		await directory.sync();
+		// A saved copy that went bad later is dropped at once, without waiting.
+		clock += 10_000;
+		setSaved({ ...getSaved(), operations: [getSaved().operations[0], getSaved().operations[0]] });
+		const before = transactionReads();
+		expect(ops((await directory.sync()).state)).toEqual(['Insert taken.erg', 'Insert alive.erg']);
+		expect(transactionReads() - before).toBe(3);
+		expect(lines).toHaveLength(2);
 	});
 
 	it('keeps serving from memory when the cache cannot be saved, and logs it once', async () => {

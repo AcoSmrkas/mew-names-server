@@ -86,7 +86,16 @@ export type DirectoryConfig = {
 	load: () => Promise<DirectoryState | null | undefined>;
 	save: (state: DirectoryState) => Promise<void>;
 	log?: (line: string) => void;
+	/** Clock, for tests. */
+	now?: () => number;
 };
+
+/**
+ * After the history read again from the start fails too, it is read in full
+ * again no sooner than this. Syncs from the saved copy, which read only the
+ * newest transactions, go on at every poll meanwhile.
+ */
+export const FULL_READ_RETRY_MS = 600_000;
 
 export type DirectorySync = { state: DirectoryState; tip: Box };
 
@@ -98,6 +107,7 @@ class DigestMismatch extends Error {}
 export function createV6Directory(config: DirectoryConfig) {
 	const { source } = config;
 	const log = config.log ?? console.log;
+	const now = config.now ?? Date.now;
 	const holdsRegistry = (box: Partial<Box> | undefined) => Boolean(box?.assets?.some((asset) => asset.tokenId === config.registryNftId));
 
 	async function liveRegistry() {
@@ -117,6 +127,8 @@ export function createV6Directory(config: DirectoryConfig) {
 
 	// While saving fails, the state lives here; otherwise every sync would walk the whole history again.
 	let unsaved: DirectoryState | null = null;
+	// When reading the whole history again last failed on a digest.
+	let fullReadFailedAt = -Infinity;
 
 	/** The operations up to `tip`, continuing from `saved` where it is an ancestor. */
 	async function rebuild(saved: DirectoryState, tip: Box): Promise<DirectoryState> {
@@ -188,12 +200,22 @@ export function createV6Directory(config: DirectoryConfig) {
 			next = await rebuild(saved, tip);
 		} catch (error) {
 			// A saved copy that cannot be replayed, or does not lead to the live
-			// tree, is dropped once and the history read again from the start.
+			// tree, is dropped once and the history read again from the start. If
+			// that fails on a digest too, the source does not agree with itself:
+			// the next syncs start from the saved copy again, and the whole history
+			// is read again only after FULL_READ_RETRY_MS, not at every poll.
 			const fromCache = saved.tipBoxId !== '' || saved.operations.length > 0;
 			if (!fromCache || !(error instanceof CacheMismatch || error instanceof DigestMismatch)) throw error;
+			if (now() - fullReadFailedAt < FULL_READ_RETRY_MS) throw error;
 			log(`V6 directory: the saved copy cannot be used (${error.message}); reading the registrar history again.`);
-			next = await rebuild(emptyState(), tip);
+			try {
+				next = await rebuild(emptyState(), tip);
+			} catch (fullError) {
+				if (fullError instanceof DigestMismatch) fullReadFailedAt = now();
+				throw fullError;
+			}
 		}
+		fullReadFailedAt = -Infinity;
 		if (next === saved && !unsaved) return { state: next, tip };
 		try {
 			await config.save(next);

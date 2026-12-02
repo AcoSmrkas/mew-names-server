@@ -1,5 +1,5 @@
-import { verifyAvlLookup } from '@ergots/avltree';
-import { describe, expect, it } from 'vitest';
+import { BatchAVLProver, verifyAvlLookup } from '@ergots/avltree';
+import { describe, expect, it, vi } from 'vitest';
 import { createV6Directory, emptyState, FULL_READ_RETRY_MS, lookupProver, nameKey, replay, type DirectoryState, type Operation } from '../src/chain/directory';
 import { createChainSource } from '../src/chain/source';
 import { fileStore } from '../src/chain/sync';
@@ -316,7 +316,7 @@ describe('V6 directory tree in memory', () => {
 	const digestOf = (tip: { additionalRegisters: Record<string, { serializedValue: string }> }) => Uint8Array.from(Buffer.from(tip.additionalRegisters.R5.serializedValue.slice(2, 68), 'hex'));
 
 	it('keeps the tree at the same registrar box, and applies only new registrations to it', async () => {
-		const steps = many(3000);
+		const steps = many(300);
 		const run = scenario(steps);
 		const first = await run.directory.sync();
 		expect(first.tree).toBeDefined();
@@ -326,15 +326,22 @@ describe('V6 directory tree in memory', () => {
 		expect(same.tree).toBe(first.tree);
 		// One more registration, against a cold start over the same history, in the same run.
 		run.grow([...steps, { name: 'alive.erg', nft: ALIVE }]);
-		let started = performance.now();
-		const next = await run.directory.sync();
-		const incremental = performance.now() - started;
-		expect(ops(next.state).at(-1)).toBe('Insert alive.erg');
-		started = performance.now();
-		const cold = await run.restart().sync();
-		const full = performance.now() - started;
-		expect(cold.state).toEqual(next.state);
-		expect(incremental).toBeLessThan(full / 5);
+		// Counted, not timed: one transaction read and one tree operation for the new registration.
+		const applied = vi.spyOn(BatchAVLProver.prototype, 'performOneOperation');
+		try {
+			const reads = run.transactionReads();
+			const next = await run.directory.sync();
+			expect(ops(next.state).at(-1)).toBe('Insert alive.erg');
+			expect(run.transactionReads() - reads).toBe(1);
+			expect(applied).toHaveBeenCalledTimes(1);
+			// A cold start over the same history replays all of it.
+			applied.mockClear();
+			const cold = await run.restart().sync();
+			expect(cold.state).toEqual(next.state);
+			expect(applied.mock.calls.length).toBeGreaterThan(steps.length);
+		} finally {
+			applied.mockRestore();
+		}
 	}, 30_000);
 
 	it('proves lookups from the synced tree, against the registrar box it was checked with', async () => {

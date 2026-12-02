@@ -198,6 +198,9 @@ function decodeData(type: WebRecordType, data: Uint8Array): string | null {
  * - a host with NS records is delegated: only NS and DS may sit there, and DS
  *   only where there is NS;
  * - no record appears twice.
+ * An NS target inside the delegated zone (ns1.alice.erg for a delegated
+ * alice.erg) needs A or AAAA records at its host (ns1): nameservers send them
+ * as glue.
  */
 export function checkWebRecords(records: WebRecord[]): string | null {
 	const seen = new Set<string>();

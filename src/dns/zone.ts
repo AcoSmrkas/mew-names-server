@@ -7,6 +7,8 @@
  * `alice.erg` and every host below it (`www.alice.erg`) come from the records
  * of the name `alice.erg`. A host with NS records is delegated: queries at or
  * below it get a referral, except DS at the cut, which this server answers.
+ * Nameservers inside the delegated zone get their addresses as glue, from the
+ * name's records at their host.
  *
  * With a signer (see dnssec.ts) the zones are signed online: queries with the
  * DO bit get RRSIGs, the DNSKEY at each zone apex, and compact denial of
@@ -47,6 +49,12 @@ export type Answer = {
 	delegation?: { owner: string; ds: ResourceRecord[] };
 	/** Addresses of a CNAME target outside these zones, after the answers. Never signed: not our data. */
 	extra?: ResourceRecord[];
+	/**
+	 * A referral's glue: A and AAAA records of the nameservers inside the
+	 * delegated zone, in the additional section (RFC 9471). Never signed: they
+	 * belong to the child zone.
+	 */
+	glue?: ResourceRecord[];
 };
 
 /** Signs for the zones (dnssec.ts makes one from a key). */
@@ -198,24 +206,26 @@ export function slipResponse(message: Uint8Array): Uint8Array | null {
 
 /**
  * Builds the answer message. Over UDP a message larger than the client's
- * limit is replaced by a truncated (TC) one, so the client retries over TCP.
- * `limit` overrides the size limit (0 always truncates).
+ * limit is replaced by a truncated (TC) one, so the client retries over TCP;
+ * that includes a referral whose glue does not fit (RFC 9471 requires all of
+ * it or TC). `limit` overrides the size limit (0 always truncates).
  */
 export function buildResponse(query: Query, answer: Answer, transport: 'udp' | 'tcp', limit = transport === 'tcp' ? 65535 : query.edns ? Math.min(Math.max(query.edns.size, 512), MAX_UDP) : 512): Uint8Array {
 	const question = [...writeName(query.question.name), ...u16(query.question.type), ...u16(query.question.class)];
 	// OPT: root name, type 41, our UDP size as class, the extended rcode, version 0, the DO bit echoed.
 	const opt = query.edns ? [0, ...u16(TYPE.OPT), ...u16(MAX_UDP), answer.rcode >> 4, 0, query.edns.do ? 0x80 : 0, 0, 0, 0] : [];
-	const header = (tc: boolean, an: number, ns: number) => [
+	const header = (tc: boolean, an: number, ns: number, ar: number) => [
 		...u16(query.id),
 		0x80 | (answer.aa ? 0x04 : 0) | (tc ? 0x02 : 0) | (query.rd ? 0x01 : 0),
 		answer.rcode & 0xf,
-		...u16(1), ...u16(an), ...u16(ns), ...u16(query.edns ? 1 : 0)
+		...u16(1), ...u16(an), ...u16(ns), ...u16(ar + (query.edns ? 1 : 0))
 	];
 	const answers = [...answer.answers, ...(answer.extra ?? [])];
-	const records = [...answers, ...answer.authority].flatMap(writeRecord);
-	const full = [...header(false, answers.length, answer.authority.length), ...question, ...records, ...opt];
+	const glue = answer.glue ?? [];
+	const records = [...answers, ...answer.authority, ...glue].flatMap(writeRecord);
+	const full = [...header(false, answers.length, answer.authority.length, glue.length), ...question, ...records, ...opt];
 	if (full.length <= limit) return Uint8Array.from(full);
-	return Uint8Array.from([...header(true, 0, 0), ...question, ...opt]);
+	return Uint8Array.from([...header(true, 0, 0, 0), ...question, ...opt]);
 }
 
 // ---------------------------------------------------------------- zone logic
@@ -260,6 +270,24 @@ function soa(zone: string, data: ZoneData): ResourceRecord {
 		...u32(3600), ...u32(600), ...u32(86400), ...u32(NEGATIVE_TTL)
 	];
 	return { name: zone, type: TYPE.SOA, ttl: NEGATIVE_TTL, data: Uint8Array.from(body) };
+}
+
+/**
+ * In-domain glue (RFC 9471): A and AAAA records for the targets of `servers`
+ * that lie inside the zone delegated at `owner`, from the records of `name`
+ * at their host. Below the cut those records are not answered on their own,
+ * so this is the only way a resolver finds those nameservers.
+ */
+function glueOf(records: WebRecord[], name: string, owner: string, servers: WebRecord[]): ResourceRecord[] {
+	const glue: ResourceRecord[] = [];
+	for (const target of new Set(servers.map((record) => targetHost(record.value)))) {
+		if (target !== owner && !target.endsWith(`.${owner}`)) continue;
+		const host = target === name ? '' : target.slice(0, -(name.length + 1));
+		for (const record of records) {
+			if (record.host === host && (record.type === 'A' || record.type === 'AAAA')) glue.push({ name: target, type: TYPE_OF[record.type], ttl: RECORD_TTL, data: rdata(record) });
+		}
+	}
+	return glue;
 }
 
 const nameserverRecords = (zone: string, data: ZoneData): ResourceRecord[] =>
@@ -313,10 +341,12 @@ export function resolve(data: ZoneData, question: Question): Answer {
 		}
 		const owner = fqdn(cut, name);
 		const ds = at('DS').map((record) => ({ name: owner, type: TYPE.DS, ttl: RECORD_TTL, data: rdata(record) }));
+		const glue = glueOf(records, name, owner, at('NS'));
 		return {
 			rcode: RCODE.NOERROR, aa: false, answers: [],
 			authority: at('NS').map((record) => ({ name: owner, type: TYPE.NS, ttl: RECORD_TTL, data: rdata(record) })),
-			delegation: { owner, ds }
+			delegation: { owner, ds },
+			...(glue.length ? { glue } : {})
 		};
 	}
 

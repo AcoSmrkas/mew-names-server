@@ -109,6 +109,45 @@ describe('zone answers', () => {
 		expect(ask('www.delegated.erg', TYPE.A).authority[0].name).toBe('delegated.erg');
 	});
 
+	it('sends glue for nameservers inside a delegation, from the name\'s own records', () => {
+		const glued: WebRecord[] = [
+			{ host: '', type: 'NS', value: 'ns1.glue.erg' },
+			{ host: '', type: 'NS', value: 'NS2.glue.erg.' },
+			{ host: '', type: 'NS', value: 'ns.example.org' },
+			{ host: 'ns1', type: 'A', value: '203.0.113.5' },
+			{ host: 'ns1', type: 'AAAA', value: '2001:db8::5' },
+			{ host: 'ns2', type: 'A', value: '203.0.113.6' },
+			{ host: 'www', type: 'A', value: '203.0.113.7' },
+			{ host: 'shop', type: 'NS', value: 'ns.shop.glue.erg' },
+			{ host: 'shop', type: 'NS', value: 'ns1.glue.erg' }
+		];
+		const data: ZoneData = { ...zone, names: new Map([...zone.names, ['glue.erg', glued]]) };
+		const glueOf = (name: string) => resolve(data, { name, type: TYPE.A, class: 1 }).glue?.map((record) => [record.name, record.type, record.data.length]);
+		const expected = [['ns1.glue.erg', TYPE.A, 4], ['ns1.glue.erg', TYPE.AAAA, 16], ['ns2.glue.erg', TYPE.A, 4]];
+		for (const name of ['glue.erg', 'ns1.glue.erg', 'x.shop.glue.erg']) expect(glueOf(name), name).toEqual(expected);
+		// Nameservers outside the delegated zone get none; neither does a referral without any.
+		expect(glueOf('x.shop.alice.erg')).toBeUndefined();
+		expect(glueOf('www.delegated.erg')).toBeUndefined();
+		// On the wire: in the additional section, before the OPT record.
+		const reply = handleMessage(query('www.glue.erg', TYPE.A, { edns: 1232 }), 'udp', data)!;
+		expect(header(reply)).toMatchObject({ rcode: RCODE.NOERROR, aa: false, tc: false, an: 0, ns: 3, ar: 4 });
+		expect(Array.from(reply.slice(-15, -11))).toEqual([203, 0, 113, 6]);
+	});
+
+	it('truncates a UDP referral whose glue does not fit, never leaving glue out', () => {
+		const servers = Array.from({ length: 8 }, (_, n) => `ns${n}`);
+		const glued: WebRecord[] = servers.flatMap((host, n): WebRecord[] => [
+			{ host: '', type: 'NS', value: `${host}.glued.erg` },
+			{ host, type: 'A', value: `203.0.113.${n}` },
+			{ host, type: 'AAAA', value: `2001:db8::${n}` }
+		]);
+		const data: ZoneData = { ...zone, names: new Map([...zone.names, ['glued.erg', glued]]) };
+		const small = handleMessage(query('glued.erg', TYPE.A), 'udp', data)!;
+		expect(header(small)).toMatchObject({ tc: true, an: 0, ns: 0, ar: 0 });
+		expect(header(handleMessage(query('glued.erg', TYPE.A, { edns: 1232 }), 'udp', data)!)).toMatchObject({ tc: false, ns: 8, ar: 17 });
+		expect(header(handleMessage(query('glued.erg', TYPE.A), 'tcp', data)!)).toMatchObject({ tc: false, ns: 8, ar: 16 });
+	});
+
 	it('answers SOA and NS at the zone apex', () => {
 		expect(ask('erg', TYPE.SOA).answers[0].type).toBe(TYPE.SOA);
 		expect(ask('ergo', TYPE.NS).answers).toHaveLength(2);
@@ -288,6 +327,13 @@ describe('DNSSEC', () => {
 		const insecure = signAnswer(resolve({ ...signed }, { name: 'delegated.erg', type: TYPE.A, class: 1 }), 'erg', signer).authority;
 		expect(insecure.map((record) => record.type)).toEqual([TYPE.NS, TYPE.NSEC, TYPE.RRSIG]);
 		expect(typesIn(insecure[1])).toEqual([TYPE.NS, TYPE.RRSIG, TYPE.NSEC]);
+	});
+
+	it('leaves glue unsigned in a signed referral', () => {
+		const glued: WebRecord[] = [{ host: '', type: 'NS', value: 'ns1.glue.erg' }, { host: '', type: 'DS', value: `7 13 2 ${'cd'.repeat(32)}` }, { host: 'ns1', type: 'A', value: '203.0.113.5' }];
+		const answer = signAnswer(resolve({ ...signed, names: new Map([['glue.erg', glued]]) }, { name: 'glue.erg', type: TYPE.A, class: 1 }), 'erg', signer);
+		expect(answer.authority.map((record) => record.type)).toEqual([TYPE.NS, TYPE.DS, TYPE.RRSIG]);
+		expect(answer.glue?.map((record) => record.type)).toEqual([TYPE.A]);
 	});
 
 	it('signs only for clients that set DO, and echoes DO', () => {

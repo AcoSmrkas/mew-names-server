@@ -49,6 +49,8 @@ export type Answer = {
 	delegation?: { owner: string; ds: ResourceRecord[] };
 	/** Addresses of a CNAME target outside these zones, after the answers. Never signed: not our data. */
 	extra?: ResourceRecord[];
+	/** A or AAAA at a CNAME whose target is outside these zones: `extra` comes from lookups that change, so the answer is never kept. */
+	outsideTarget?: boolean;
 	/**
 	 * A referral's glue: A and AAAA records of the nameservers inside the
 	 * delegated zone, in the additional section (RFC 9471). Never signed: they
@@ -449,6 +451,7 @@ export function resolve(data: ZoneData, question: Question): Answer {
 		// Resolvers that follow the RFCs ignore them and look the target up themselves.
 		const target = targetHost(cname.value);
 		if ((question.type === TYPE.A || question.type === TYPE.AAAA) && outside(target, data.zones)) {
+			answer.outsideTarget = true;
 			const extra = (data.external?.records(target, question.type) ?? []).filter((record) => record.type === question.type);
 			if (extra.length) answer.extra = extra.map((record) => ({ ...record, ttl: Math.min(record.ttl, RECORD_TTL) }));
 		}
@@ -652,7 +655,7 @@ export function handleMessage(message: Uint8Array, transport: 'udp' | 'tcp', dat
 	if (kept) return finish(forQuery(kept, message, query), limit);
 
 	const answer = resolve(data, folded.question);
-	const keep = answer.rcode === RCODE.NOERROR && !answer.denial?.missing && !answer.extra && (!answer.delegation || answer.delegation.owner === name);
+	const keep = answer.rcode === RCODE.NOERROR && !answer.denial?.missing && !answer.outsideTarget && (!answer.delegation || answer.delegation.owner === name);
 	const send = (final: Answer, cacheable: boolean) => {
 		const encoded = encode(folded, final);
 		if (cacheable) remember(cache, key, encoded);

@@ -529,6 +529,17 @@ describe('answer cache', () => {
 		expect(bytes).toBeLessThanOrEqual(8 * 1024 * 1024);
 	});
 
+	it('keeps no A or AAAA answer at a CNAME outside the zones: its target is looked up again', () => {
+		const looked = new Map<string, ResourceRecord[]>();
+		const kept: ZoneData = { ...data(), external: { records: (host, type) => (looked.get(host) ?? []).filter((record) => record.type === type) } };
+		const message = query('www.alice.erg', TYPE.A);
+		// The target is not looked up yet: the CNAME alone.
+		expect(header(handleMessage(message, 'udp', kept)!)).toMatchObject({ an: 1 });
+		looked.set('example.netlify.app', addressRecords('example.netlify.app', 'A', ['192.0.2.59'], 60));
+		expect(header(handleMessage(message, 'udp', kept)!)).toMatchObject({ an: 2 });
+		expect(keptAnswers(kept).entries).toBe(0);
+	});
+
 	it('starts again when the signatures move to the next hour', () => {
 		const kept = data();
 		const message = withDo(query('alice.erg', TYPE.A, { edns: 1232 }));

@@ -1,3 +1,4 @@
+import { createHmac, createSecretKey, randomBytes } from 'node:crypto';
 import net from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { BUCKETS, createBuckets, createTcpLimits, createUdpLimiter, networkOf, siteOf, sipHash24, slotOf, take, TCP_MAX_PER_NETWORK, TCP_MAX_PER_SITE } from '../src/dns/limits';
@@ -95,15 +96,24 @@ describe('client buckets', () => {
 		expect(slotOf(one, '2001:db8:1:2300::1', 'site')).toBe(slotOf(one, '2001:db8:1:ff00::1', 'site'));
 	});
 
-	it('costs about a microsecond a packet or less', () => {
+	it('picks a bucket in less time than an HMAC of the network, measured in the same run', () => {
 		const buckets = createBuckets();
+		const key = createSecretKey(randomBytes(32));
 		const addresses = Array.from({ length: 20_000 }, (_, n) => (n % 2 ? `${byte()}.${byte()}.${byte()}.1` : randomIpv6()));
-		for (const address of addresses) slotOf(buckets, address);
-		const started = performance.now();
-		for (let round = 0; round < 5; round += 1) for (const address of addresses) slotOf(buckets, address);
-		const micros = ((performance.now() - started) * 1000) / (addresses.length * 5);
-		// About 1 µs on a laptop, most of it reading the address; the limit leaves room for slow runners.
-		expect(micros).toBeLessThan(5);
+		const timeOf = (pick: (address: string) => number) => {
+			const started = performance.now();
+			for (const address of addresses) pick(address);
+			return performance.now() - started;
+		};
+		// Rounds take turns and the best of each counts, so load on the machine
+		// slows both alike. On a laptop the pick takes about a fifth of the HMAC's time.
+		let ours = Infinity;
+		let hmac = Infinity;
+		for (let round = 0; round < 5; round += 1) {
+			ours = Math.min(ours, timeOf((address) => slotOf(buckets, address)));
+			hmac = Math.min(hmac, timeOf((address) => createHmac('sha256', key).update(networkOf(address)).digest().readUInt32BE(0)));
+		}
+		expect(ours).toBeLessThan(hmac);
 	});
 
 	it('keeps answering new real networks through a flood from 320,000 random networks', () => {
@@ -179,6 +189,28 @@ describe('TCP limits', () => {
 		for (let net56 = 2; net56 < 256; net56 += 1) for (let n = 0; n < 10; n += 1) if (limits.query(`2001:db8:9:${(net56 << 8).toString(16)}::1`, now)) more += 1;
 		expect(more).toBe(200);
 		expect(limits.query('2001:db8:a::1', now)).toBe(true);
+	});
+
+	it('takes no query token from a /56 when its /48 says no', () => {
+		const limits = createTcpLimits({ rate: 20, signRate: 500 });
+		const now = Date.now();
+		// Two /56s use up their /48 (burst 400).
+		for (const other of ['2001:db8:c:100::1', '2001:db8:c:200::1']) expect(Array.from({ length: 200 }, () => limits.query(other, now)).every(Boolean)).toBe(true);
+		const asking = '2001:db8:c:300::1';
+		expect(Array.from({ length: 300 }, () => limits.query(asking, now)).some(Boolean)).toBe(false);
+		// A second later the /48 has 200 again, and the /56 still has its whole burst of 200.
+		expect(Array.from({ length: 300 }, () => limits.query(asking, now + 1000)).filter(Boolean)).toHaveLength(200);
+	});
+
+	it('takes no share of the signing budget from a network when the budget says no', () => {
+		const limits = createTcpLimits({ rate: 20, signRate: 100 });
+		const now = Date.now();
+		// Ten sites use up the budget (burst 200) with their shares (burst 20 each).
+		for (let site = 0; site < 10; site += 1) for (let n = 0; n < 20; n += 1) expect(limits.canSign(`2001:db8:${(0x200 + site).toString(16)}::1`, now)).toBe(true);
+		const asking = '2001:db8:300::1';
+		expect(Array.from({ length: 50 }, () => limits.canSign(asking, now)).some(Boolean)).toBe(false);
+		// A second later the budget has 100 again, and the network still has its whole share of 20.
+		expect(Array.from({ length: 50 }, () => limits.canSign(asking, now + 1000)).filter(Boolean)).toHaveLength(20);
 	});
 
 	it('gives one network at most a tenth of the TCP signing budget', () => {

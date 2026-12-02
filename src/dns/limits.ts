@@ -254,27 +254,45 @@ export function slotOf(buckets: Buckets, address: string, scope: 'network' | 'si
 	return sipHash24(buckets.key, message, 8) % BUCKETS;
 }
 
+/** The tokens in bucket `slot` at `now` (`rate` a second, burst 2x). A bucket never used has `at` 0, so it starts full. */
+const tokensIn = (buckets: Buckets, slot: number, rate: number, now: number) => Math.min(rate * 2, buckets.tokens[slot] + (Math.max(0, now - buckets.at[slot]) / 1000) * rate);
+
+/** Whether bucket `slot` has a token, without taking it. */
+export const hasToken = (buckets: Buckets, slot: number, rate: number, now = Date.now()) => tokensIn(buckets, slot, rate, now) >= 1;
+
 /** Takes one token from bucket `slot` (`rate` a second, burst 2x); false when it is empty. */
 export function take(buckets: Buckets, slot: number, rate: number, now = Date.now()) {
-	// A bucket never used has `at` 0, so it starts full.
-	const tokens = Math.min(rate * 2, buckets.tokens[slot] + (Math.max(0, now - buckets.at[slot]) / 1000) * rate);
+	const tokens = tokensIn(buckets, slot, rate, now);
 	buckets.at[slot] = now;
 	const allowed = tokens >= 1;
 	buckets.tokens[slot] = allowed ? tokens - 1 : tokens;
 	return allowed;
 }
 
-/** One token bucket: `rate` a second, burst 2x. Returns a function that takes a token, false when empty. */
+/**
+ * One token bucket: `rate` a second, burst 2x. Returns a function that takes a
+ * token (false when empty); its `available` says whether one is there without
+ * taking it.
+ */
 export function tokenBucket(rate: number) {
 	let tokens = rate * 2;
 	let at = Date.now();
-	return (now = Date.now()) => {
+	const refill = (now: number) => {
 		tokens = Math.min(rate * 2, tokens + (Math.max(0, now - at) / 1000) * rate);
 		at = now;
+	};
+	const takeToken = (now = Date.now()) => {
+		refill(now);
 		if (tokens < 1) return false;
 		tokens -= 1;
 		return true;
 	};
+	return Object.assign(takeToken, {
+		available(now = Date.now()) {
+			refill(now);
+			return tokens >= 1;
+		}
+	});
 }
 
 // ------------------------------------------------------------ UDP
@@ -335,14 +353,25 @@ export function createTcpLimits(options: { rate: number; signRate: number }) {
 				for (const key of keys) count(key, -1);
 			};
 		},
-		/** Takes one query from the client's network, and from its site for IPv6. */
+		/**
+		 * Takes one query from the client's network, and from its site for IPv6.
+		 * Both are checked before either is taken, so a refused query costs nothing.
+		 */
 		query(address: string, now = Date.now()) {
-			if (!take(queries, slotOf(queries, address), options.rate * 5, now)) return false;
-			return !isIpv6Client(address) || take(queries, slotOf(queries, address, 'site'), options.rate * 10, now);
+			const network = slotOf(queries, address);
+			if (!isIpv6Client(address)) return take(queries, network, options.rate * 5, now);
+			const site = slotOf(queries, address, 'site');
+			if (!hasToken(queries, network, options.rate * 5, now) || !hasToken(queries, site, options.rate * 10, now)) return false;
+			return take(queries, network, options.rate * 5, now) && take(queries, site, options.rate * 10, now);
 		},
-		/** Whether an answer to this client may be signed: its share first, then the TCP budget. */
+		/**
+		 * Whether an answer to this client may be signed: its share and the TCP
+		 * budget are both checked before either is taken.
+		 */
 		canSign(address: string, now = Date.now()) {
-			return take(shares, slotOf(shares, address, 'site'), shareRate, now) && signAll(now);
+			const share = slotOf(shares, address, 'site');
+			if (!hasToken(shares, share, shareRate, now) || !signAll.available(now)) return false;
+			return take(shares, share, shareRate, now) && signAll(now);
 		},
 		/** Connections open now, by network and site (for tests). */
 		get open() {

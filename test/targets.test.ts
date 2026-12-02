@@ -162,7 +162,7 @@ describe('CNAME target addresses', () => {
 		const t = setup(upstream);
 		upstream['mixed.example'] = {
 			A: { status: 'ok', addresses: ['10.1.2.3', '1.1.1.1', '127.0.0.1', '192.168.1.1'].map((address) => ({ address, ttl: 300 })) },
-			AAAA: { status: 'ok', addresses: ['::1', 'fd00::1', '::ffff:10.0.0.1'].map((address) => ({ address, ttl: 300 })) }
+			AAAA: { status: 'ok', addresses: ['::1', 'fd00::1', '::ffff:10.0.0.1', '2002:a00:1::1', '2001:0:4136:e378:8000:63bf:3fff:fdd2'].map((address) => ({ address, ttl: 300 })) }
 		};
 		upstream['inside.example'] = { A: t.ok('127.0.0.1', 300) };
 		await t.cache.refresh(['mixed.example', 'inside.example']);
@@ -181,10 +181,13 @@ describe('CNAME target addresses', () => {
 			'2001:db8::1', '2001:0db8:ffff::1', '3fff::1', '100::1', '64:ff9b::a00:1', '64:ff9b::808:808',
 			'::ffff:127.0.0.1', '::ffff:10.0.0.1', '::ffff:192.168.1.1', '::ffff:169.254.169.254', '::ffff:192.0.2.1',
 			'::ffff:7f00:1', '0:0:0:0:0:ffff:a00:1', '::ffff:8.8.8.8',
+			// 6to4 (here of 10.0.0.1, 127.0.0.1 and 8.8.8.8) and Teredo.
+			'2002:a00:1::1', '2002:7f00:1::', '2002:808:808::1', '2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff',
+			'2001::1', '2001:0:4136:e378:8000:63bf:3fff:fdd2', '2001:0:ffff:ffff:ffff:ffff:ffff:ffff',
 			'not an address', '', '1.1.1', '01.1.1.1'
 		];
 		for (const address of notPublic) expect(isPublicAddress(address), address).toBe(false);
-		for (const address of ['1.1.1.1', '8.8.8.8', '100.63.255.255', '100.128.0.1', '172.15.255.255', '172.32.0.1', '192.0.1.255', '192.169.0.1', '223.255.255.255', '2606:4700:4700::1111', '2620:fe::fe', '2a00:1450:4001::1']) {
+		for (const address of ['1.1.1.1', '8.8.8.8', '100.63.255.255', '100.128.0.1', '172.15.255.255', '172.32.0.1', '192.0.1.255', '192.169.0.1', '223.255.255.255', '2606:4700:4700::1111', '2620:fe::fe', '2a00:1450:4001::1', '2001:4860:4860::8888', '2003::1', '2001:200::1']) {
 			expect(isPublicAddress(address), address).toBe(true);
 		}
 	});

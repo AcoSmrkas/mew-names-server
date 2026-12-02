@@ -464,6 +464,39 @@ describe('V6 directory against a stale box index', () => {
 		list(next.tip);
 		expect(ops((await directory.sync()).state)).toEqual(['Insert taken.erg', 'Insert alive.erg', 'Insert again.erg']);
 	});
+
+	it('without a node, follows a reorganisation that replaced a refresh, and refuses the boxes of its own history', async () => {
+		const { directory, list, chain, getSaved, reads } = stale({ node: false });
+		const steps: Step[] = [{ name: 'taken.erg', nft: TAKEN }, { refresh: true }, { refresh: true }];
+		const first = registrarHistory(steps);
+		chain(first);
+		list(first.tip);
+		await directory.sync();
+		// The box after the first refresh: the synced box's own history, still listed after it was spent.
+		const behind = registrarHistory(steps.slice(0, 2)).tip;
+		list(behind);
+		await expect(directory.sync()).rejects.toThrow('older than the one already synced');
+		// A reorganisation replaces the second refresh: the same registrations, another box.
+		const forked = registrarHistory(steps, { forkAt: 2 });
+		chain(forked);
+		list(forked.tip);
+		const start = reads();
+		const after = await directory.sync();
+		expect(after.tip.boxId).toBe(forked.tip.boxId);
+		expect(ops(after.state)).toEqual(['Insert taken.erg']);
+		expect(getSaved().tipBoxId).toBe(forked.tip.boxId);
+		expect(reads() - start).toBe(2);
+		// The box after the first refresh is in the new box's history too: still refused.
+		list(behind);
+		await expect(directory.sync()).rejects.toThrow('older than the one already synced');
+		// A registration on the new branch goes on from it.
+		const next = registrarHistory([...steps, { name: 'alive.erg', nft: ALIVE }], { forkAt: 2 });
+		chain(next);
+		list(next.tip);
+		const again = reads();
+		expect(ops((await directory.sync()).state)).toEqual(['Insert taken.erg', 'Insert alive.erg']);
+		expect(reads() - again).toBe(1);
+	});
 });
 
 describe('directory cache file', () => {

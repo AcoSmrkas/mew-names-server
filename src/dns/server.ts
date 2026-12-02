@@ -59,11 +59,19 @@ const MISSING = new Set(['ENODATA', 'ENOTFOUND', 'NOTFOUND', 'ENONAME']);
 
 // TCP: one handshake per client, so no spoofing, but each connection is bounded:
 // connections and queries per client network and IPv6 site, and connections in
-// all (see limits.ts); time to the first query, queries per connection,
-// lifetime, idle time, and query size. While an answer waits to be sent, no
-// more queries are read, so a client that sends without reading holds at most
-// one socket buffer of answers, and is dropped when it stays idle.
+// all (see limits.ts); time to the first query, and for every query to arrive
+// in full once it has begun; queries per connection, lifetime, idle time, and
+// query size. While an answer waits to be sent, no more queries are read, so a
+// client that sends without reading holds at most one small socket buffer of
+// answers, and is dropped when it stays idle. Buffers are kept small, so all
+// connections together stay within a few tens of MB.
 const TCP_FIRST_QUERY_MS = 2000;
+/** Socket buffer size each way (Node's default is 64 KiB). */
+const TCP_HIGH_WATER = 4096;
+/** Queries received and not yet answered; a client that sends this much without reading answers is dropped. */
+const TCP_MAX_UNREAD = 16 * 1024;
+/** Answers not yet taken by the client. */
+const TCP_MAX_UNSENT = 32 * 1024;
 const TCP_MAX_QUERIES = 100;
 const TCP_IDLE_MS = 10_000;
 const TCP_LIFETIME_MS = 30_000;
@@ -179,35 +187,50 @@ export async function startDnsServer(options: DnsServerOptions) {
 		socket.setTimeout(TCP_IDLE_MS, () => socket.destroy());
 		const lifetime = setTimeout(() => socket.destroy(), TCP_LIFETIME_MS);
 		const firstQuery = setTimeout(() => socket.destroy(), firstQueryMs);
-		socket.once('close', () => { clearTimeout(lifetime); clearTimeout(firstQuery); });
+		// A query that has begun to arrive (even one byte of its length) must be
+		// whole within firstQueryMs, so trickling bytes never holds a slot open.
+		let partial: NodeJS.Timeout | null = null;
+		const stopPartial = () => {
+			if (partial) clearTimeout(partial);
+			partial = null;
+		};
+		socket.once('close', () => { clearTimeout(lifetime); clearTimeout(firstQuery); stopPartial(); });
 
+		const answerQueries = () => {
+			while (!draining && buffer.length >= 2) {
+				const size = buffer.readUInt16BE(0);
+				if (size > TCP_MAX_QUERY) return socket.destroy();
+				if (buffer.length < 2 + size) return;
+				clearTimeout(firstQuery);
+				stopPartial();
+				if (!tcpLimits.query(address)) return socket.destroy();
+				const reply = handleMessage(buffer.subarray(2, 2 + size), 'tcp', current(), canSign, options.zones);
+				buffer = buffer.subarray(2 + size);
+				answered += 1;
+				if (!reply || answered > TCP_MAX_QUERIES) return socket.destroy();
+				connection.touch();
+				const framed = Buffer.alloc(2 + reply.length);
+				framed.writeUInt16BE(reply.length, 0);
+				framed.set(reply, 2);
+				if (!socket.write(framed)) {
+					if (socket.writableLength > TCP_MAX_UNSENT) return socket.destroy();
+					// Read nothing more until the client has taken the answers. Waiting
+					// on the client is not a partial query: the idle timeout covers it.
+					draining = true;
+					stopPartial();
+					socket.pause();
+					socket.once('drain', () => {
+						draining = false;
+						socket.resume();
+						work();
+					});
+				}
+			}
+		};
 		const work = () => {
 			try {
-				while (!draining && buffer.length >= 2) {
-					const size = buffer.readUInt16BE(0);
-					if (size > TCP_MAX_QUERY) return socket.destroy();
-					if (buffer.length < 2 + size) return;
-					clearTimeout(firstQuery);
-					if (!tcpLimits.query(address)) return socket.destroy();
-					const reply = handleMessage(buffer.subarray(2, 2 + size), 'tcp', current(), canSign, options.zones);
-					buffer = buffer.subarray(2 + size);
-					answered += 1;
-					if (!reply || answered > TCP_MAX_QUERIES) return socket.destroy();
-					connection.touch();
-					const framed = Buffer.alloc(2 + reply.length);
-					framed.writeUInt16BE(reply.length, 0);
-					framed.set(reply, 2);
-					if (!socket.write(framed)) {
-						// Read nothing more until the client has taken the answers.
-						draining = true;
-						socket.pause();
-						socket.once('drain', () => {
-							draining = false;
-							socket.resume();
-							work();
-						});
-					}
-				}
+				answerQueries();
+				if (buffer.length && !draining && !socket.destroyed) partial ??= setTimeout(() => socket.destroy(), firstQueryMs);
 			} catch {
 				socket.destroy();
 			}
@@ -215,6 +238,8 @@ export async function startDnsServer(options: DnsServerOptions) {
 		socket.on('data', (chunk: Buffer) => {
 			buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
 			work();
+			// Left over: at most one partial query, unless answers are waiting on the client.
+			if (buffer.length > TCP_MAX_UNREAD) socket.destroy();
 		});
 	}
 
@@ -252,7 +277,7 @@ export async function startDnsServer(options: DnsServerOptions) {
 			servers.push(udp);
 			udp.on('error', (error) => logError('socket', `DNS UDP ${address}: ${error.message}`));
 
-			const tcp = net.createServer(serveTcp);
+			const tcp = net.createServer({ highWaterMark: TCP_HIGH_WATER }, serveTcp);
 			await new Promise<void>((resolve, reject) => {
 				tcp.once('error', reject);
 				tcp.listen({ port: options.port, host: address, ipv6Only: ipv6 }, () => { tcp.off('error', reject); resolve(); });

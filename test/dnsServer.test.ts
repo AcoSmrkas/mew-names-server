@@ -220,6 +220,34 @@ describe('nameserver limits', () => {
 		}
 	});
 
+	it('closes a TCP connection whose next query does not arrive in full in time', async () => {
+		const { index } = world();
+		await index.refresh();
+		const { server, port } = await serve({ view: index.view({ maxStaleMs: 900_000 }), rate: 1000, signRate: 500, log: () => {}, tcp: { firstQueryMs: 300 } });
+		const trickling = tcpClient(port);
+		const idle = tcpClient(port);
+		try {
+			expect(rcode((await trickling.ask(query('alice.erg', TYPE.A)))!)).toBe(RCODE.NOERROR);
+			expect(rcode((await idle.ask(query('alice.erg', TYPE.A)))!)).toBe(RCODE.NOERROR);
+			// The next query's length (64 bytes), then one byte every 100 ms: never whole in time.
+			const start = Date.now();
+			trickling.socket.write(Buffer.from([0x00, 0x40]));
+			const drip = setInterval(() => { if (!trickling.socket.destroyed) trickling.socket.write(Buffer.from([0x41])); }, 100);
+			try {
+				await closed(trickling.socket);
+			} finally {
+				clearInterval(drip);
+			}
+			expect(Date.now() - start).toBeLessThan(1500);
+			// A connection that is merely idle between queries stays open.
+			expect(idle.socket.destroyed).toBe(false);
+			expect(rcode((await idle.ask(query('alice.erg', TYPE.A)))!)).toBe(RCODE.NOERROR);
+		} finally {
+			for (const client of [trickling, idle]) client.socket.destroy();
+			server.close();
+		}
+	});
+
 	it('refuses a TCP message longer than any query', async () => {
 		const { index } = world();
 		await index.refresh();

@@ -269,11 +269,11 @@ The package exports its building blocks, so another program can add its own rout
 | `mew-names-server/web-records` | Encoding and decoding of the web records in R9 |
 | `mew-names-server/config` | Mainnet registry NFT id and contract trees |
 
-None of these modules does anything when imported. Add the repository as a dependency pinned to a tag, and install with `--ignore-scripts`:
+None of these modules does anything when imported. Add the repository as a dependency pinned to a commit, not a tag (a tag can be moved), and install with `--ignore-scripts`. This is the commit of v0.1.2:
 
 ```json
 "dependencies": {
-  "mew-names-server": "github:AcoSmrkas/mew-names-server#v0.1.2"
+  "mew-names-server": "github:AcoSmrkas/mew-names-server#e317e4880a36ecd0c84662a0d990ad703753230a"
 }
 ```
 

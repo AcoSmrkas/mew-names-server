@@ -63,8 +63,8 @@ const MISSING = new Set(['ENODATA', 'ENOTFOUND', 'NOTFOUND', 'ENONAME']);
 // in full once it has begun; queries per connection, lifetime, idle time, and
 // query size. While an answer waits to be sent, no more queries are read, so a
 // client that sends without reading holds at most one small socket buffer of
-// answers, and is dropped when it stays idle. Buffers are kept small, so all
-// connections together stay within a few tens of MB.
+// answers, and is dropped when it stays idle. Buffers are kept small: at most
+// about 26 KiB a connection, about 100 MB with every connection in use.
 const TCP_FIRST_QUERY_MS = 2000;
 /** Socket buffer size each way (Node's default is 64 KiB). */
 const TCP_HIGH_WATER = 4096;

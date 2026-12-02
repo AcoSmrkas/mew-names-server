@@ -19,7 +19,7 @@
  *                   DS (43)    key tag (2), algorithm (1), digest type (1), digest:
  *                              digest type 1 (SHA-1, 20 bytes), 2 (SHA-256, 32),
  *                              3 (GOST R 34.11-94, 32), 4 (SHA-384, 48),
- *                              5 (GOST R 34.11-2012, 64) or 6 (SM3, 32)
+ *                              5 (GOST R 34.11-2012, 32) or 6 (SM3, 32)
  *                   TLSA (52)  usage (1), selector (1), matching type (1), digest:
  *                              matching type 1 (SHA-256, 32 bytes) or 2 (SHA-512, 64 bytes);
  *                              usage 2 or 3 (no CA issues certificates for these TLDs),
@@ -107,7 +107,7 @@ function formatIpv6(bytes: Uint8Array) {
  * are refused. A resolver that does not support an assigned type treats the
  * delegation as unsigned, so it is safe to publish.
  */
-const DS_DIGEST_BYTES: Record<number, number> = { 1: 20, 2: 32, 3: 32, 4: 48, 5: 64, 6: 32 };
+const DS_DIGEST_BYTES: Record<number, number> = { 1: 20, 2: 32, 3: 32, 4: 48, 5: 32, 6: 32 };
 
 /** Digests only: a full certificate (matching type 0) does not fit in a record. */
 const TLSA_DIGEST_BYTES: Record<number, number> = { 1: 32, 2: 64 };

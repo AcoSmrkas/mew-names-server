@@ -346,7 +346,7 @@ export function createV6Directory(config: DirectoryConfig) {
 		wholeReadFailed = null;
 		if (olderThanSynced(next)) {
 			if (!source.hasNode) throw new Error(`The V6 registrar box ${tip.boxId} is older than the one already synced (${synced!.state.tipBoxId}).`);
-			log(`V6 directory: the node holds registrar box ${tip.boxId}, older than ${synced!.state.tipBoxId}; a reorganisation dropped the newer one.`);
+			log(`V6 directory: the node holds registrar box ${tip.boxId}, with no registrations after those of ${synced!.state.tipBoxId}; following the chain after a reorganisation.`);
 		}
 		const { state, tree } = next;
 		synced = { state, tree };

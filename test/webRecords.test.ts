@@ -18,9 +18,9 @@ describe('web records format', () => {
 
 	it('takes DS digests of the assigned types (1 to 6) at their own length, and no other type', () => {
 		const ds = (value: string): WebRecord[] => [{ host: 'shop', type: 'NS', value: 'ns1.example.com' }, { host: 'shop', type: 'DS', value }];
-		for (const value of [`1 13 1 ${'ab'.repeat(20)}`, `1 13 2 ${'ab'.repeat(32)}`, `1 13 3 ${'ab'.repeat(32)}`, `1 13 4 ${'ab'.repeat(48)}`, `1 13 5 ${'ab'.repeat(64)}`, `1 13 6 ${'ab'.repeat(32)}`]) expect(roundTrip(ds(value)), value).toEqual(ds(value));
+		for (const value of [`1 13 1 ${'ab'.repeat(20)}`, `1 13 2 ${'ab'.repeat(32)}`, `1 13 3 ${'ab'.repeat(32)}`, `1 13 4 ${'ab'.repeat(48)}`, `1 13 5 ${'ab'.repeat(32)}`, `1 13 6 ${'ab'.repeat(32)}`]) expect(roundTrip(ds(value)), value).toEqual(ds(value));
 		for (const value of ['12345 13 2 abcd', `1 13 2 ${'ab'.repeat(20)}`, `1 13 2 ${'ab'.repeat(48)}`, `1 13 1 ${'ab'.repeat(32)}`, `1 13 4 ${'ab'.repeat(32)}`, `1 13 2 ${'a'.repeat(63)}`,
-			`1 13 0 ${'ab'.repeat(32)}`, `1 13 3 ${'ab'.repeat(20)}`, `1 13 5 ${'ab'.repeat(32)}`, `1 13 6 ${'ab'.repeat(48)}`, `1 13 7 ${'ab'.repeat(32)}`, `1 13 255 ${'ab'.repeat(48)}`]) {
+			`1 13 0 ${'ab'.repeat(32)}`, `1 13 3 ${'ab'.repeat(20)}`, `1 13 5 ${'ab'.repeat(64)}`, `1 13 6 ${'ab'.repeat(48)}`, `1 13 7 ${'ab'.repeat(32)}`, `1 13 255 ${'ab'.repeat(48)}`]) {
 			expect(checkWebRecords(ds(value)), value).toMatch(/not a valid DS/);
 		}
 		// Bytes written without the SDK: a short SHA-256 digest makes the whole set ignored.

@@ -17,8 +17,9 @@
  *                   CNAME (5), NS (2)  target name as lowercase ASCII, no trailing dot
  *                   TXT (16)   one UTF-8 string, at most 255 bytes
  *                   DS (43)    key tag (2), algorithm (1), digest type (1), digest:
- *                              digest type 1 (SHA-1, 20 bytes), 2 (SHA-256, 32 bytes)
- *                              or 4 (SHA-384, 48 bytes)
+ *                              digest type 1 (SHA-1, 20 bytes), 2 (SHA-256, 32),
+ *                              3 (GOST R 34.11-94, 32), 4 (SHA-384, 48),
+ *                              5 (GOST R 34.11-2012, 64) or 6 (SM3, 32)
  *                   TLSA (52)  usage (1), selector (1), matching type (1), digest:
  *                              matching type 1 (SHA-256, 32 bytes) or 2 (SHA-512, 64 bytes);
  *                              usage 2 or 3 (no CA issues certificates for these TLDs),
@@ -101,8 +102,12 @@ function formatIpv6(bytes: Uint8Array) {
 	return `${hex.slice(0, start).join(':')}::${hex.slice(start + length).join(':')}`;
 }
 
-/** DS digest types and their lengths. Others (0, GOST, unassigned) are refused: resolvers cannot use them. */
-const DS_DIGEST_BYTES: Record<number, number> = { 1: 20, 2: 32, 4: 48 };
+/**
+ * The IANA-assigned DS digest types and their lengths. Others (0, unassigned)
+ * are refused. A resolver that does not support an assigned type treats the
+ * delegation as unsigned, so it is safe to publish.
+ */
+const DS_DIGEST_BYTES: Record<number, number> = { 1: 20, 2: 32, 3: 32, 4: 48, 5: 64, 6: 32 };
 
 /** Digests only: a full certificate (matching type 0) does not fit in a record. */
 const TLSA_DIGEST_BYTES: Record<number, number> = { 1: 32, 2: 64 };
@@ -198,9 +203,9 @@ function decodeData(type: WebRecordType, data: Uint8Array): string | null {
  * - a host with NS records is delegated: only NS and DS may sit there, and DS
  *   only where there is NS;
  * - no record appears twice.
- * An NS target inside the delegated zone (ns1.alice.erg for a delegated
- * alice.erg) needs A or AAAA records at its host (ns1): nameservers send them
- * as glue.
+ * Not checked, but advised: an NS target inside the delegated zone
+ * (ns1.alice.erg for a delegated alice.erg) should have A or AAAA records at
+ * its host (ns1), which nameservers send as glue.
  */
 export function checkWebRecords(records: WebRecord[]): string | null {
 	const seen = new Set<string>();

@@ -248,6 +248,53 @@ describe('nameserver limits', () => {
 		}
 	});
 
+	it('closes a TCP connection whose client does not take its answers in time', async () => {
+		const { index } = world();
+		await index.refresh();
+		// Server sockets report a full buffer on every answer. Each client's 'drain' comes
+		// after the delay set for its port, or never (null): a client that does not read.
+		const drainAfter = new Map<number, number | null>();
+		const create = net.createServer;
+		const spy = vi.spyOn(net, 'createServer').mockImplementation(((options: net.ServerOpts, listener: (socket: net.Socket) => void) =>
+			create(options, (socket) => {
+				const write = socket.write.bind(socket) as (chunk: Buffer) => boolean;
+				socket.write = ((chunk: Buffer) => {
+					write(chunk);
+					const delay = drainAfter.get(socket.remotePort ?? 0);
+					if (typeof delay === 'number') setTimeout(() => socket.emit('drain'), delay);
+					return false;
+				}) as typeof socket.write;
+				listener(socket);
+			})) as typeof net.createServer);
+		let served: Awaited<ReturnType<typeof serve>>;
+		try {
+			served = await serve({ view: index.view({ maxStaleMs: 900_000 }), rate: 1000, signRate: 500, log: () => {}, tcp: { drainMs: 300 } });
+		} finally {
+			spy.mockRestore();
+		}
+		const { server, port } = served;
+		const stuck = tcpClient(port);
+		const slow = tcpClient(port);
+		try {
+			await Promise.all([stuck, slow].map((client) => new Promise((resolve) => client.socket.once('connect', resolve))));
+			drainAfter.set(stuck.socket.localPort!, null);
+			drainAfter.set(slow.socket.localPort!, 100);
+			const start = Date.now();
+			expect(rcode((await stuck.ask(query('alice.erg', TYPE.A)))!)).toBe(RCODE.NOERROR);
+			expect(rcode((await slow.ask(query('alice.erg', TYPE.A)))!)).toBe(RCODE.NOERROR);
+			// Within the deadline, not after the 10 s idle timeout.
+			await closed(stuck.socket);
+			expect(Date.now() - start).toBeLessThan(1500);
+			// A client that takes its answers in time stays open, past the deadline.
+			await new Promise((resolve) => setTimeout(resolve, 400));
+			expect(slow.socket.destroyed).toBe(false);
+			expect(rcode((await slow.ask(query('alice.erg', TYPE.A)))!)).toBe(RCODE.NOERROR);
+		} finally {
+			for (const client of [stuck, slow]) client.socket.destroy();
+			server.close();
+		}
+	});
+
 	it('refuses a TCP message longer than any query', async () => {
 		const { index } = world();
 		await index.refresh();

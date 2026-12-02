@@ -41,8 +41,8 @@ export type DnsServerOptions = {
 	/** DNSKEY RDATA of keys published but not signing (during a key change). */
 	standbyKeys?: Uint8Array[];
 	log?: (line: string) => void;
-	/** TCP connections in all and the time a connection has for its first query; tests set them lower. */
-	tcp?: { maxConnections?: number; firstQueryMs?: number };
+	/** TCP connections in all, the time a connection has for its first query, and the time a client has to take answers waiting to be sent; tests set them lower. */
+	tcp?: { maxConnections?: number; firstQueryMs?: number; drainMs?: number };
 };
 
 /** Hosts without IPv6 egress: never try AAAA first. Call once at start-up, before any lookup. */
@@ -61,11 +61,14 @@ const MISSING = new Set(['ENODATA', 'ENOTFOUND', 'NOTFOUND', 'ENONAME']);
 // connections and queries per client network and IPv6 site, and connections in
 // all (see limits.ts); time to the first query, and for every query to arrive
 // in full once it has begun; queries per connection, lifetime, idle time, and
-// query size. While an answer waits to be sent, no more queries are read, so a
-// client that sends without reading holds at most one small socket buffer of
-// answers, and is dropped when it stays idle. Buffers are kept small: at most
-// about 26 KiB a connection, about 100 MB with every connection in use.
+// query size. While an answer waits to be sent, no more queries are read, and
+// the client has TCP_DRAIN_MS to take it, so a client that sends without
+// reading holds at most one small socket buffer of answers, and a slot for no
+// more than that. Buffers are kept small: at most about 26 KiB a connection,
+// about 100 MB with every connection in use.
 const TCP_FIRST_QUERY_MS = 2000;
+/** Time for the client to take answers that wait to be sent (once the socket buffer is full). */
+const TCP_DRAIN_MS = 2000;
 /** Socket buffer size each way (Node's default is 64 KiB). */
 const TCP_HIGH_WATER = 4096;
 /** Queries received and not yet answered; a client that sends this much without reading answers is dropped. */
@@ -169,6 +172,7 @@ export async function startDnsServer(options: DnsServerOptions) {
 	const udpSign = createSignBudget(options.signRate);
 	const tcpLimits = createTcpLimits({ rate: options.rate, signRate: options.signRate, maxConnections: options.tcp?.maxConnections });
 	const firstQueryMs = options.tcp?.firstQueryMs ?? TCP_FIRST_QUERY_MS;
+	const drainMs = options.tcp?.drainMs ?? TCP_DRAIN_MS;
 	for (const timer of timers) timer.unref();
 
 	function serveTcp(socket: net.Socket) {
@@ -194,7 +198,10 @@ export async function startDnsServer(options: DnsServerOptions) {
 			if (partial) clearTimeout(partial);
 			partial = null;
 		};
-		socket.once('close', () => { clearTimeout(lifetime); clearTimeout(firstQuery); stopPartial(); });
+		// Answers wait on the client: it must take them within drainMs. Reading a
+		// few bytes now and then does not extend this, as it would the idle timeout.
+		let late: NodeJS.Timeout | null = null;
+		socket.once('close', () => { clearTimeout(lifetime); clearTimeout(firstQuery); stopPartial(); if (late) clearTimeout(late); });
 
 		const answerQueries = () => {
 			while (!draining && buffer.length >= 2) {
@@ -215,11 +222,14 @@ export async function startDnsServer(options: DnsServerOptions) {
 				if (!socket.write(framed)) {
 					if (socket.writableLength > TCP_MAX_UNSENT) return socket.destroy();
 					// Read nothing more until the client has taken the answers. Waiting
-					// on the client is not a partial query: the idle timeout covers it.
+					// on the client is not a partial query: it has its own deadline.
 					draining = true;
 					stopPartial();
 					socket.pause();
+					late = setTimeout(() => socket.destroy(), drainMs);
 					socket.once('drain', () => {
+						if (late) clearTimeout(late);
+						late = null;
 						draining = false;
 						socket.resume();
 						work();

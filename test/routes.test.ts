@@ -119,7 +119,8 @@ describe('API limits', () => {
 		for (const url of [`/v1/reverse?address=${long}`, `/v1/names?controller=${long}`]) {
 			const started = performance.now();
 			const answer = await get(url);
-			expect(performance.now() - started).toBeLessThan(10);
+			// Decoding it took about a second; the check before decoding takes well under a millisecond.
+			expect(performance.now() - started).toBeLessThan(250);
 			expect(answer).toMatchObject({ status: 400 });
 		}
 		const almost = addressOf('alice') + '2'.repeat(121 - addressOf('alice').length);
@@ -193,6 +194,42 @@ describe('API limits', () => {
 			expect((await first).status).toBe(200);
 			expect((await second).status).toBe(200);
 			expect(most).toBe(1);
+		} finally {
+			await server.close();
+		}
+	});
+
+	it('runs 4 batch lookups at once and queues 256 by default, and never holds up reverse lookups', async () => {
+		let release = () => {};
+		const gate = new Promise<void>((resolve) => (release = resolve));
+		let running = 0;
+		let most = 0;
+		const view = {
+			health: () => ({ status: 'ok' }),
+			reverse: (address: string) => ({ address, names: [] }),
+			async resolveMany() {
+				running += 1;
+				most = Math.max(most, running);
+				await gate;
+				running -= 1;
+				return { results: [] };
+			}
+		} as unknown as NameView;
+		const server = await startApiServer({ view, host: '127.0.0.1', port: 0, log: () => {} });
+		try {
+			const port = (server.server.address() as AddressInfo).port;
+			const held = Array.from({ length: 4 + 256 }, (_, n) => rawGet(port, `/v1/resolve/batch?names=n${n}.erg`));
+			// Wait until every request has reached the server.
+			const connections = () => new Promise<number>((resolve) => server.server.getConnections((_error, count) => resolve(count)));
+			for (let wait = 0; wait < 100 && (await connections()) < held.length; wait += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			expect(running).toBe(4);
+			expect((await rawGet(port, '/v1/resolve/batch?names=over.erg')).status).toBe(503);
+			const reverse = await rawGet(port, `/v1/reverse?address=${addressOf('alice')}`);
+			expect([reverse.status, JSON.parse(reverse.body).names]).toEqual([200, []]);
+			release();
+			expect((await Promise.all(held)).every(({ status }) => status === 200)).toBe(true);
+			expect(most).toBe(4);
 		} finally {
 			await server.close();
 		}

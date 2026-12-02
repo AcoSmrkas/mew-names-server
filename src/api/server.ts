@@ -11,9 +11,9 @@ export type ApiServerOptions = {
 	view: NameView;
 	host: string;
 	port: number;
-	/** Heavy requests (batch, reverse) running at once, for all clients together (default 2). */
+	/** Batch lookups running at once, for all clients together (default 4). */
 	heavyConcurrency?: number;
-	/** Heavy requests waiting for a turn; past that they get 503 (default 32). */
+	/** Batch lookups waiting for a turn; past that they get 503 (default 256). */
 	heavyQueue?: number;
 	log?: (line: string) => void;
 };
@@ -67,7 +67,7 @@ function respond(response: ServerResponse, status: number, body: unknown, header
 export async function startApiServer(options: ApiServerOptions) {
 	// Errors here come from client requests: never one log line per request.
 	const logError = throttledLog(options.log ?? console.log);
-	const heavy = createLimiter(options.heavyConcurrency ?? 2, options.heavyQueue ?? 32);
+	const heavy = createLimiter(options.heavyConcurrency ?? 4, options.heavyQueue ?? 256);
 
 	async function handle(request: IncomingMessage, response: ServerResponse) {
 		if (request.method === 'OPTIONS') return respond(response, 204, {});

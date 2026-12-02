@@ -55,8 +55,8 @@ function answer(result: ReturnType<NameView['resolve']> | ReturnType<NameView['w
 	return { status: status === 'invalid_name' ? 400 : 404, body: { error, name, status, ...Object.fromEntries(present) } };
 }
 
-/** Paths whose work grows with the request (many names, many lookups): servers bound how many run at once. */
-export const HEAVY_PATHS = Object.freeze(['/v1/resolve/batch', '/v1/reverse']);
+/** Paths whose work grows with the request (many names, each with a proof): servers bound how many run at once. */
+export const HEAVY_PATHS = Object.freeze(['/v1/resolve/batch']);
 
 /**
  * The request target as a URL, or null unless it is a plain path ("/v1/...",

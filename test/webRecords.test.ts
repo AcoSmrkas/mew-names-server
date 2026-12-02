@@ -23,12 +23,30 @@ describe('web records format', () => {
 			`1 13 0 ${'ab'.repeat(32)}`, `1 13 3 ${'ab'.repeat(20)}`, `1 13 5 ${'ab'.repeat(64)}`, `1 13 6 ${'ab'.repeat(48)}`, `1 13 7 ${'ab'.repeat(32)}`, `1 13 255 ${'ab'.repeat(48)}`]) {
 			expect(checkWebRecords(ds(value)), value).toMatch(/not a valid DS/);
 		}
-		// Bytes written without the SDK: a short SHA-256 digest makes the whole set ignored.
+		// Bytes from a writer before v0.1.3 (any digest length): a short SHA-256 digest
+		// leaves out its delegation, and only it.
+		const apex: WebRecord = { host: '', type: 'A', value: '192.0.2.7' };
+		const glue: WebRecord = { host: 'ns1.shop', type: 'A', value: '192.0.2.53' };
+		const other: WebRecord[] = [{ host: 'blog', type: 'NS', value: 'ns.example.org' }, { host: 'blog', type: 'DS', value: `2 13 2 ${'cd'.repeat(32)}` }];
+		const shorten = (bytes: Uint8Array) => {
+			// The shop DS entry ends the set: its length byte, then key tag, algorithm, digest type, digest.
+			return Uint8Array.from([...bytes.slice(0, -37), 8, ...bytes.slice(-36, -32), ...bytes.slice(-32, -28)]);
+		};
 		const good = encodeWebRecords(ds(`1 13 2 ${'ab'.repeat(32)}`));
-		// The DS entry ends the set: its length byte, then key tag, algorithm, digest type, digest.
-		const short = Uint8Array.from([...good.slice(0, -37), 8, ...good.slice(-36, -32), ...good.slice(-32, -28)]);
 		expect(decodeWebRecords(good)).toHaveLength(2);
-		expect(decodeWebRecords(short)).toEqual([]);
+		expect(decodeWebRecords(shorten(good))).toEqual([]);
+		const mixed = encodeWebRecords([apex, ...other, glue, ...ds(`1 13 2 ${'ab'.repeat(32)}`)]);
+		expect(decodeWebRecords(mixed)).toHaveLength(6);
+		// The glue below shop goes with it.
+		expect(decodeWebRecords(shorten(mixed))).toEqual([apex, ...other]);
+		// Unknown digest types too; a DS at the name itself leaves the whole name out.
+		const unassigned = mixed.slice();
+		unassigned[unassigned.length - 33] = 9;
+		expect(decodeWebRecords(unassigned)).toEqual([apex, ...other]);
+		const atApex = encodeWebRecords([{ host: '', type: 'NS', value: 'ns.example.org' }, { host: '', type: 'DS', value: `1 13 2 ${'ab'.repeat(32)}` }]);
+		expect(decodeWebRecords(shorten(atApex))).toEqual([]);
+		// Writing stays strict.
+		expect(checkWebRecords([apex, ...ds('1 13 2 aabbccdd')])).toMatch(/not a valid DS/);
 	});
 
 	it('encodes no records as no bytes', () => {

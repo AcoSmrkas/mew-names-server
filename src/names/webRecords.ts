@@ -263,6 +263,8 @@ function parseWebRecords(bytes: Uint8Array): { records: WebRecord[]; unknown: nu
 	const records: WebRecord[] = [];
 	/** Entries of types this reader does not know: host and raw bytes. */
 	const unknown: { host: string; key: string }[] = [];
+	/** Hosts with a DS this reader cannot use: their delegations are left out. */
+	const unusable = new Set<string>();
 	let offset = 1;
 	while (offset < bytes.length) {
 		const hostLength = bytes[offset];
@@ -279,9 +281,23 @@ function parseWebRecords(bytes: Uint8Array): { records: WebRecord[]; unknown: nu
 			unknown.push({ host, key: Array.from(bytes.slice(typeAt, dataEnd)).join(',') });
 			continue;
 		}
-		const value = decodeData(type, bytes.slice(dataLengthAt + 1, dataEnd));
+		const data = bytes.slice(dataLengthAt + 1, dataEnd);
+		// Writers before v0.1.3 took a DS digest of any length. One whose type or
+		// length cannot be used makes its delegation unusable, not the whole set:
+		// the delegation (and everything below it) is left out, so the rest of the
+		// name still answers and the delegation is never served unsigned.
+		if (type === 'DS' && data.length >= 5 && DS_DIGEST_BYTES[data[3]] !== data.length - 4) {
+			unusable.add(host);
+			continue;
+		}
+		const value = decodeData(type, data);
 		if (value === null) return null;
 		records.push({ host, type, value });
+	}
+	if (unusable.size) {
+		const cut = (host: string) => [...unusable].some((at) => at === '' || host === at || host.endsWith(`.${at}`));
+		records.splice(0, records.length, ...records.filter((record) => !cut(record.host)));
+		unknown.splice(0, unknown.length, ...unknown.filter((entry) => !cut(entry.host)));
 	}
 	if (checkWebRecords(records)) return null;
 	// The sharing rules count unknown types too (see the format above).

@@ -131,10 +131,11 @@ export const FULL_READ_RETRY_MS = 600_000;
 export type DirectorySync = { state: DirectoryState; tip: Box; tree: RegistryTree };
 /**
  * `trail`: the registrar boxes of the synced box's own history after its newest
- * registration (that registration's box included), as far as this process has
- * read them.
+ * registration (that registration's box included). Null when they could not be
+ * read (a start from the saved copy, which holds no boxes): read again at the
+ * next sync.
  */
-type Synced = { state: DirectoryState; tree: RegistryTree; trail: Set<string> };
+type Synced = { state: DirectoryState; tree: RegistryTree; trail: Set<string> | null };
 
 /** The saved directory cannot be replayed or does not rebuild the live tree. */
 class CacheMismatch extends Error {}
@@ -190,7 +191,7 @@ export function createV6Directory(config: DirectoryConfig) {
 	let wholeReadFailed: { tipBoxId: string; at: number; error: Error } | null = null;
 
 	/** Where a sync starts: the synced state in memory, else the saved copy, whose tree is built when it is used. */
-	async function startingPoint(): Promise<{ state: DirectoryState; tree: RegistryTree | null; trail?: Set<string> }> {
+	async function startingPoint(): Promise<{ state: DirectoryState; tree: RegistryTree | null; trail?: Set<string> | null }> {
 		if (synced) return synced;
 		const loaded = await config.load();
 		const state = loaded?.version === STATE_VERSION && Array.isArray(loaded.operations) && typeof loaded.tipBoxId === 'string' ? loaded : emptyState();
@@ -206,7 +207,34 @@ export function createV6Directory(config: DirectoryConfig) {
 	 * reading back to genesis. `continued`: the walk reached `base`'s own box,
 	 * so the live box is not older than it.
 	 */
-	async function rebuild(base: { state: DirectoryState; tree: RegistryTree | null; trail?: Set<string> }, tip: Box): Promise<Synced & { continued: boolean }> {
+	/**
+	 * The registrar boxes from `boxId` back to the box of the newest registration
+	 * in `known` (or to genesis), read from the chain: the trail of a box synced
+	 * from the saved copy, which is the live box or one of its history, so its
+	 * transactions can be read. Null when they cannot be read now.
+	 */
+	async function trailBack(boxId: string, transactionId: string | undefined, known: Map<string, number>): Promise<Set<string> | null> {
+		const trail = new Set<string>();
+		try {
+			for (;;) {
+				if (trail.has(boxId)) return null;
+				trail.add(boxId);
+				if (!transactionId) return null;
+				if (known.has(transactionId)) return trail;
+				const transaction = await source.transaction(transactionId);
+				const created = transaction.outputs?.[0];
+				if (created?.boxId !== boxId || !holdsRegistry(created)) return null;
+				const previous = transaction.inputs?.find(holdsRegistry);
+				if (!previous) return trail;
+				boxId = previous.boxId;
+				transactionId = previous.outputTransactionId;
+			}
+		} catch {
+			return null;
+		}
+	}
+
+	async function rebuild(base: { state: DirectoryState; tree: RegistryTree | null; trail?: Set<string> | null }, tip: Box): Promise<Synced & { continued: boolean }> {
 		const live = String(register(tip, 5)).toLowerCase();
 		const saved = base.state;
 		let tree = base.tree;
@@ -217,11 +245,13 @@ export function createV6Directory(config: DirectoryConfig) {
 				throw new CacheMismatch((error as Error).message);
 			}
 		}
+		// base's registrations by transaction, and how many of them the live box's history keeps.
+		const knownAt = new Map(saved.operations.map((operation, n) => [operation.transactionId, n]));
 		if (tip.boxId === saved.tipBoxId) {
 			// Never trust a saved copy alone: its tree must be the live one. (For the
 			// tree in memory this is one comparison: nothing is replayed.)
-			if (treeConstant(proverAt(tree).digest()) === live) return { state: saved, tree, trail: base.trail ?? new Set([tip.boxId]), continued: true };
-			throw new CacheMismatch('it does not rebuild the live registrar');
+			if (treeConstant(proverAt(tree).digest()) !== live) throw new CacheMismatch('it does not rebuild the live registrar');
+			return { state: saved, tree, trail: base.trail ?? (await trailBack(tip.boxId, tip.transactionId, knownAt)), continued: true };
 		}
 
 		const found: { name: string; key: string; value: string; transactionId: string; digest: string | undefined }[] = [];
@@ -229,8 +259,6 @@ export function createV6Directory(config: DirectoryConfig) {
 		let transactionId = tip.transactionId;
 		let reachedGenesis = false;
 		let continued = false;
-		// base's registrations by transaction, and how many of them the live box's history keeps.
-		const knownAt = new Map(saved.operations.map((operation, n) => [operation.transactionId, n]));
 		let kept = saved.operations.length;
 		// The boxes walked, up to the box of the newest registration.
 		const trail: string[] = [];
@@ -300,8 +328,12 @@ export function createV6Directory(config: DirectoryConfig) {
 			}
 		}
 		if (treeConstant(prover.digest()) !== live) throw mismatch('Rebuilt V6 directory does not match the live registrar.');
-		const after = new Set(trail);
-		if (continued && !trailDone) for (const box of base.trail ?? []) after.add(box);
+		// No registration since base's box: its trail goes on this one (read from the chain for a saved copy).
+		let after: Set<string> | null = new Set(trail);
+		if (continued && !trailDone) {
+			const before = base.trail ?? (await trailBack(saved.tipBoxId, transactionId, knownAt));
+			after = before && new Set([...trail, ...before]);
+		}
 		return { state: { version: STATE_VERSION, tipBoxId: tip.boxId, operations }, tree: treeOf(prover), trail: after, continued };
 	}
 
@@ -311,9 +343,10 @@ export function createV6Directory(config: DirectoryConfig) {
 	 * spent, or one that a reorganisation left in place of the synced box. With
 	 * a node it is taken: the node's UTXO set holds it. Without a node it is
 	 * taken only when it holds the same registrations and is not in the synced
-	 * box's own history (`trail`): a reorganisation replaced a refresh, and the
-	 * directory stays the same. Otherwise it is refused until the chain moves
-	 * past it.
+	 * box's own history (`trail`, read back from the chain after a start from the
+	 * saved copy): a reorganisation replaced a refresh, and the directory stays
+	 * the same. Otherwise (also while that history cannot be read) it is refused
+	 * until the chain moves past it.
 	 */
 	function olderThanSynced(next: { state: DirectoryState; continued: boolean }) {
 		if (!synced || next.continued || next.state.tipBoxId === synced.state.tipBoxId) return false;
@@ -362,7 +395,7 @@ export function createV6Directory(config: DirectoryConfig) {
 		if (olderThanSynced(next)) {
 			const was = synced!;
 			if (source.hasNode) log(`V6 directory: the node holds registrar box ${tip.boxId}, with no registrations after those of ${was.state.tipBoxId}; following the chain after a reorganisation.`);
-			else if (next.state.operations.length === was.state.operations.length && !was.trail.has(tip.boxId)) log(`V6 directory: the index lists registrar box ${tip.boxId}, with the same registrations as ${was.state.tipBoxId} on another branch; following the chain after a reorganisation.`);
+			else if (next.state.operations.length === was.state.operations.length && was.trail && !was.trail.has(tip.boxId)) log(`V6 directory: the index lists registrar box ${tip.boxId}, with the same registrations as ${was.state.tipBoxId} on another branch; following the chain after a reorganisation.`);
 			else throw new Error(`The V6 registrar box ${tip.boxId} is older than the one already synced (${was.state.tipBoxId}).`);
 		}
 		const { state, tree, trail } = next;

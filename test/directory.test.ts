@@ -398,14 +398,15 @@ describe('V6 directory against a stale box index', () => {
 		};
 		let saved: DirectoryState = emptyState();
 		const saves: DirectoryState[] = [];
-		const directory = createV6Directory({
+		// A new process each call, with the same saved copy.
+		const open = () => createV6Directory({
 			source: createChainSource({ explorer: 'explorer', ...(options.node ? { node: 'node' } : {}), fetchImpl }),
 			registryNftId: REGISTRY_NFT, registrarTree: REGISTRAR_TREE, recordTree: RECORD_TREE,
 			load: async () => saved,
 			save: async (state) => { saved = state; saves.push(state); },
 			log: () => {}
 		});
-		return { directory, older, newer, before, saves, reads: () => reads, getSaved: () => saved, list: (...boxes: { boxId: string }[]) => { listed = boxes as typeof listed; }, chain: (next: typeof history) => { history = next; } };
+		return { directory: open(), restart: open, older, newer, before, saves, reads: () => reads, getSaved: () => saved, list: (...boxes: { boxId: string }[]) => { listed = boxes as typeof listed; }, chain: (next: typeof history) => { history = next; } };
 	}
 
 	it('with a node, takes only the listed registrar box the node holds unspent', async () => {
@@ -496,6 +497,69 @@ describe('V6 directory against a stale box index', () => {
 		const again = reads();
 		expect(ops((await directory.sync()).state)).toEqual(['Insert taken.erg', 'Insert alive.erg']);
 		expect(reads() - again).toBe(1);
+	});
+
+	it('without a node, reads the synced box\'s history again after a restart', async () => {
+		const { directory, restart, list, chain, getSaved, reads } = stale({ node: false });
+		const steps: Step[] = [{ name: 'taken.erg', nft: TAKEN }, { refresh: true }, { refresh: true }];
+		const history = registrarHistory(steps);
+		const behind = registrarHistory(steps.slice(0, 2)).tip;
+		chain(history);
+		list(history.tip);
+		await directory.sync();
+		// A new process starts from the saved copy at the same box: the two refreshes are read back.
+		const reopened = restart();
+		const start = reads();
+		expect((await reopened.sync()).tip.boxId).toBe(history.tip.boxId);
+		expect(reads() - start).toBe(2);
+		// The box after the first refresh, still listed after it was spent: refused.
+		list(behind);
+		await expect(reopened.sync()).rejects.toThrow('older than the one already synced');
+		expect(getSaved().tipBoxId).toBe(history.tip.boxId);
+		// A reorganisation that replaced the second refresh is still followed.
+		const forked = registrarHistory(steps, { forkAt: 2 });
+		chain(forked);
+		list(forked.tip);
+		expect((await reopened.sync()).tip.boxId).toBe(forked.tip.boxId);
+	});
+
+	it('without a node, after a restart and a refresh, refuses the boxes before the saved one', async () => {
+		const { directory, restart, list, chain, getSaved } = stale({ node: false });
+		const steps: Step[] = [{ name: 'taken.erg', nft: TAKEN }, { refresh: true }, { refresh: true }];
+		const saved = registrarHistory(steps.slice(0, 2));
+		chain(saved);
+		list(saved.tip);
+		await directory.sync();
+		// The next process finds one more refresh: it goes on from the saved box, and reads back from it.
+		const reopened = restart();
+		const history = registrarHistory(steps);
+		chain(history);
+		list(history.tip);
+		expect((await reopened.sync()).tip.boxId).toBe(history.tip.boxId);
+		// taken.erg's own registrar box, before the saved one: refused.
+		list(registrarHistory(steps.slice(0, 1)).tip);
+		await expect(reopened.sync()).rejects.toThrow('older than the one already synced');
+		expect(getSaved().tipBoxId).toBe(history.tip.boxId);
+	});
+
+	it('without a node, refuses an older box while the synced box\'s history cannot be read', async () => {
+		const { directory, restart, list, chain, getSaved } = stale({ node: false });
+		const steps: Step[] = [{ name: 'taken.erg', nft: TAKEN }, { refresh: true }, { refresh: true }];
+		const history = registrarHistory(steps);
+		chain(history);
+		list(history.tip);
+		await directory.sync();
+		// The next process cannot read the refreshes (the explorer has dropped them), so it cannot tell
+		// a reorganisation from a stale listing.
+		const reopened = restart();
+		const { [history.tip.transactionId]: _dropped, ...rest } = history.transactions;
+		chain({ ...history, transactions: rest });
+		expect((await reopened.sync()).tip.boxId).toBe(history.tip.boxId);
+		const forked = registrarHistory(steps, { forkAt: 2 });
+		chain(forked);
+		list(forked.tip);
+		await expect(reopened.sync()).rejects.toThrow('older than the one already synced');
+		expect(getSaved().tipBoxId).toBe(history.tip.boxId);
 	});
 });
 

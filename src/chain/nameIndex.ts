@@ -212,9 +212,12 @@ export function createNameIndex(config: IndexConfig) {
 	 * index can still list a box after it was spent (alone, or next to its
 	 * successor), so with a node each candidate is checked against the node's
 	 * UTXO set, and the read fails when none of them is unspent there: the
-	 * successor is not indexed yet. Without a node, more than one candidate fails.
+	 * successor is not indexed yet. An index can also leave a box out, so with
+	 * a node an empty list means burned only when the node no longer holds
+	 * `known`, the box last seen with the NFT. Without a node, more than one
+	 * candidate fails.
 	 */
-	async function holderOf(tokenId: string): Promise<Box | null> {
+	async function holderOf(tokenId: string, known?: Box | null): Promise<Box | null> {
 		const items = await source.unspentByTokenId(tokenId);
 		const candidates = items.filter((box) => box?.boxId && box.assets?.some((asset) => asset.tokenId === tokenId));
 		if (!hasNode) {
@@ -226,6 +229,7 @@ export function createNameIndex(config: IndexConfig) {
 		if (live.length === 1) return live[0];
 		if (live.length > 1) throw new Error(`The node holds ${live.length} boxes with one name NFT.`);
 		if (candidates.length) throw new Error('The index lists a spent box for a name NFT; its successor is not indexed yet.');
+		if (known?.boxId && (await source.isUnspent(known.boxId))) throw new Error('The index lists no box for a name NFT that the node still holds.');
 		return null;
 	}
 
@@ -294,7 +298,7 @@ export function createNameIndex(config: IndexConfig) {
 		const tip = recent.reduce<{ id: string; height: number } | null>((oldest, item) => (!oldest || item.height < oldest.height ? item : oldest), null);
 		if (!tip?.id) throw new Error('Could not read the newest blocks.');
 		const next = new Map<string, Box | null>();
-		await mapLimit([...tokenIds], 8, async (tokenId) => next.set(tokenId, await holderOf(tokenId)));
+		await mapLimit([...tokenIds], 8, async (tokenId) => next.set(tokenId, await holderOf(tokenId, holders.get(tokenId))));
 		holders = next;
 		scanned = { height: tip.height, id: tip.id };
 		lastFullAt = now();

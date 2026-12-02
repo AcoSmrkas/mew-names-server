@@ -486,6 +486,29 @@ describe('index freshness', () => {
 		expect((await blind.get('/v1/resolve?name=alice.erg'))).toMatchObject({ status: 502 });
 	});
 
+	it('never reads a name as burned while the node still holds the box the index left out', async () => {
+		let clock = 1_000_000;
+		const web = encodeWebRecords([{ host: '', type: 'A', value: '192.0.2.7' }]);
+		const box = recordBox({ name: 'alice.erg', tokenId: NFT.alice, web });
+		const { index, fake, get } = withGet(setup({ names: { 'alice.erg': { tokenId: NFT.alice } }, boxes: [box], node: true, now: () => clock }));
+		await index.poll();
+		expect([...index.activeNames().keys()]).toEqual(['alice.erg']);
+		// At the next full read the index lists nothing for the NFT, but the node still holds the box.
+		fake.state.utxo = [box.boxId];
+		fake.state.boxes = [];
+		clock += 31 * 60_000;
+		fake.mine();
+		expect(await index.poll()).toBe(false);
+		expect(index.lastError()).toContain('node still holds');
+		// The last good snapshot answers until it is too old; never "burned".
+		expect(index.view({ maxStaleMs: 3_600_000, maxLagBlocks: 2 }).activeNames().has('alice.erg')).toBe(true);
+		expect((await get('/v1/resolve?name=alice.erg')).status).toBe(502);
+		// Once the node has no such box either, the NFT is burned.
+		fake.state.utxo = [];
+		expect(await index.poll()).toBe(true);
+		expect((await get('/v1/resolve?name=alice.erg'))).toMatchObject({ status: 404, body: { status: 'invalid' } });
+	});
+
 	it('lets each reader keep its own bounds over one shared refresh', async () => {
 		let clock = 1_000_000;
 		const { index, fake } = world({ now: () => clock });

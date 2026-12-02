@@ -5,11 +5,12 @@
  * DNSSEC signing key; every nameserver listed for a zone must sign with the
  * same key.
  */
+import { createHmac, createSecretKey, randomBytes, type KeyObject } from 'node:crypto';
 import dgram from 'node:dgram';
 import dns from 'node:dns';
 import net from 'node:net';
 import type { NameView } from '../chain/nameIndex';
-import { throttledLog } from '../log';
+import { throttledLogs } from '../log';
 import { webName } from '../names/name';
 import type { WebRecord } from '../names/webRecords';
 import { createTargetCache } from './targets';
@@ -30,7 +31,7 @@ export type DnsServerOptions = {
 	hostmaster: string;
 	/** UDP queries per second per client network (/24 or /56), burst 2x; TCP gets 5x per network. */
 	rate: number;
-	/** Signed answers per second for all clients together (UDP and TCP), burst 2x. */
+	/** Signed answers per second for all clients together, burst 2x: this many over UDP and as many again over TCP. */
 	signRate: number;
 	signer?: Signer;
 	/** DNSKEY RDATA of keys published but not signing (during a key change). */
@@ -52,14 +53,13 @@ const MISSING = new Set(['ENODATA', 'ENOTFOUND', 'NOTFOUND', 'ENONAME']);
 
 // UDP answers can be spoofed toward a victim, so each source network gets a
 // small token bucket: a /24 for IPv4, a /56 for IPv6. TCP clients cannot spoof,
-// so they get a larger bucket per network. Both tables are bounded: once one is
-// full, new networks share one overflow bucket (existing ones are kept) until
-// the sweep drops networks that went quiet.
-export const MAX_BUCKETS = 100_000;
-/** Queries per second for all networks that arrive while a table is full. */
-const OVERFLOW_RATE = 20;
+// so they get a larger bucket per network. The buckets are a fixed array, and a
+// keyed hash with a random key per process picks a network's bucket: there is
+// no table to fill, and nobody can aim at the bucket of a given network.
+// Networks that share a bucket share its rate.
+export const BUCKETS = 65_536;
 
-/** The client network a UDP bucket is kept for: /24 for IPv4, /56 for IPv6. */
+/** The client network a bucket is picked for: /24 for IPv4, /56 for IPv6. */
 export function networkOf(address: string): string {
 	if (net.isIPv4(address)) return address.split('.').slice(0, 3).join('.');
 	if (address.startsWith('::ffff:') && net.isIPv4(address.slice(7))) return networkOf(address.slice(7));
@@ -71,27 +71,36 @@ export function networkOf(address: string): string {
 	return `${groups.slice(0, 3).join(':')}:${groups[3].slice(0, 2)}`;
 }
 
-type Bucket = { tokens: number; at: number };
-export type Buckets = { table: Map<string, Bucket>; overflow: Bucket };
-export const createBuckets = (): Buckets => ({ table: new Map(), overflow: { tokens: OVERFLOW_RATE * 2, at: Date.now() } });
+export type Buckets = { key: KeyObject; tokens: Float64Array; at: Float64Array };
+/** BUCKETS token buckets, all full, and a new random key. */
+export const createBuckets = (): Buckets => ({ key: createSecretKey(randomBytes(32)), tokens: new Float64Array(BUCKETS), at: new Float64Array(BUCKETS) });
 
-/** Takes one token for `key`; false when its bucket is empty. */
-export function take(buckets: Buckets, key: string, rate: number) {
-	const now = Date.now();
-	let bucket = buckets.table.get(key);
-	if (!bucket && buckets.table.size >= MAX_BUCKETS) {
-		// A flood of (spoofed) new networks shares one small bucket.
-		bucket = buckets.overflow;
-		rate = OVERFLOW_RATE;
-	} else if (!bucket) {
-		bucket = { tokens: rate * 2, at: now };
-		buckets.table.set(key, bucket);
-	}
-	bucket.tokens = Math.min(rate * 2, bucket.tokens + ((now - bucket.at) / 1000) * rate);
-	bucket.at = now;
-	if (bucket.tokens < 1) return false;
-	bucket.tokens -= 1;
-	return true;
+/** The bucket of a network: a keyed hash, so it differs from process to process. */
+export const bucketOf = (buckets: Buckets, network: string) => createHmac('sha256', buckets.key).update(network).digest().readUInt32BE(0) % BUCKETS;
+
+/** Takes one token from the bucket of `network` (`rate` a second, burst 2x); false when it is empty. */
+export function take(buckets: Buckets, network: string, rate: number, now = Date.now()) {
+	const slot = bucketOf(buckets, network);
+	// A bucket never used has `at` 0, so it starts full.
+	const tokens = Math.min(rate * 2, buckets.tokens[slot] + (Math.max(0, now - buckets.at[slot]) / 1000) * rate);
+	buckets.at[slot] = now;
+	const allowed = tokens >= 1;
+	buckets.tokens[slot] = allowed ? tokens - 1 : tokens;
+	return allowed;
+}
+
+/** One token bucket: `rate` a second, burst 2x. Returns a function that takes a token, false when empty. */
+export function tokenBucket(rate: number) {
+	let tokens = rate * 2;
+	let at = Date.now();
+	return () => {
+		const now = Date.now();
+		tokens = Math.min(rate * 2, tokens + (Math.max(0, now - at) / 1000) * rate);
+		at = now;
+		if (tokens < 1) return false;
+		tokens -= 1;
+		return true;
+	};
 }
 
 // TCP: one handshake per client, so no spoofing, but each connection is bounded:
@@ -107,8 +116,9 @@ const TCP_MAX_BUFFER = 66_000;
 
 export async function startDnsServer(options: DnsServerOptions) {
 	const log = options.log ?? console.log;
-	// Errors that clients can trigger: never one log line per packet.
-	const logError = throttledLog(log);
+	// Errors that clients can trigger: never one log line per packet, and one
+	// throttle per kind (CNAME lookups, UDP queries, sockets), so no kind hides another.
+	const logError = throttledLogs(log);
 	const { view } = options;
 	const timers: NodeJS.Timeout[] = [];
 
@@ -170,7 +180,7 @@ export async function startDnsServer(options: DnsServerOptions) {
 		try {
 			await external.refresh(outsideTargets(zone.names, options.zones).slice(0, MAX_TARGETS));
 		} catch (error) {
-			logError(`DNS: CNAME target lookups: ${(error as Error).message}`);
+			logError('targets', `DNS: CNAME target lookups: ${(error as Error).message}`);
 		} finally {
 			refreshing = false;
 			// Addresses that run out before the next pass are looked up again a second after
@@ -190,14 +200,12 @@ export async function startDnsServer(options: DnsServerOptions) {
 	const tcpBuckets = createBuckets();
 	const allowed = (address: string) => take(udpBuckets, networkOf(address), options.rate);
 	const allowedTcp = (network: string) => take(tcpBuckets, network, options.rate * 5);
-	// Each signature is CPU on the one thread that also syncs the chain: one global
-	// budget for signed answers over UDP and TCP. Past it, answers are truncated.
-	const signing = createBuckets();
-	const canSign = () => take(signing, 'all', options.signRate);
-	timers.push(setInterval(() => {
-		const cutoff = Date.now() - 60_000;
-		for (const { table } of [udpBuckets, tcpBuckets]) for (const [key, bucket] of table) if (bucket.at < cutoff) table.delete(key);
-	}, 15_000));
+	// Each signature is CPU on the one thread that also syncs the chain, so signed
+	// answers have a budget; past it, answers are truncated. UDP and TCP have one
+	// each: a spoofed UDP flood must not use up the answers that validating
+	// resolvers get when they retry over TCP.
+	const canSignUdp = tokenBucket(options.signRate);
+	const canSignTcp = tokenBucket(options.signRate);
 	for (const timer of timers) timer.unref();
 
 	const perNetwork = new Map<string, number>();
@@ -225,7 +233,7 @@ export async function startDnsServer(options: DnsServerOptions) {
 				while (buffer.length >= 2 && buffer.length >= 2 + buffer.readUInt16BE(0)) {
 					const size = buffer.readUInt16BE(0);
 					if (!allowedTcp(network)) return socket.destroy();
-					const reply = handleMessage(buffer.subarray(2, 2 + size), 'tcp', current(), canSign, options.zones);
+					const reply = handleMessage(buffer.subarray(2, 2 + size), 'tcp', current(), canSignTcp, options.zones);
 					buffer = buffer.subarray(2 + size);
 					answered += 1;
 					if (!reply || answered > TCP_MAX_QUERIES) return socket.destroy();
@@ -255,10 +263,10 @@ export async function startDnsServer(options: DnsServerOptions) {
 				// a client sends may take the process down.
 				try {
 					if (!remote.port || !allowed(remote.address)) return;
-					const reply = handleMessage(message, 'udp', current(), canSign, options.zones);
+					const reply = handleMessage(message, 'udp', current(), canSignUdp, options.zones);
 					if (reply) udp.send(reply, remote.port, remote.address, () => {});
 				} catch (error) {
-					logError(`DNS UDP ${address}: ${(error as Error).message}`);
+					logError('udp', `DNS UDP ${address}: ${(error as Error).message}`);
 				}
 			});
 			await new Promise<void>((resolve, reject) => {
@@ -266,7 +274,7 @@ export async function startDnsServer(options: DnsServerOptions) {
 				udp.bind(options.port, address, () => { udp.off('error', reject); resolve(); });
 			});
 			servers.push(udp);
-			udp.on('error', (error) => logError(`DNS UDP ${address}: ${error.message}`));
+			udp.on('error', (error) => logError('socket', `DNS UDP ${address}: ${error.message}`));
 
 			const tcp = net.createServer(serveTcp);
 			tcp.maxConnections = TCP_MAX_CONNECTIONS;
@@ -275,7 +283,7 @@ export async function startDnsServer(options: DnsServerOptions) {
 				tcp.listen(options.port, address, () => { tcp.off('error', reject); resolve(); });
 			});
 			servers.push(tcp);
-			tcp.on('error', (error) => logError(`DNS TCP ${address}: ${error.message}`));
+			tcp.on('error', (error) => logError('socket', `DNS TCP ${address}: ${error.message}`));
 		}
 	} catch (error) {
 		closeAll();

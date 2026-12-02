@@ -16,3 +16,16 @@ export function throttledLog(log: (line: string) => void, intervalMs = 60_000, n
 		skipped = 0;
 	};
 }
+
+/**
+ * One throttledLog per kind of error, so a flood of one kind never hides
+ * another. Kinds are names fixed in the code, never anything a client sent.
+ */
+export function throttledLogs(log: (line: string) => void, intervalMs = 60_000, now: () => number = Date.now) {
+	const kinds = new Map<string, (line: string) => void>();
+	return (kind: string, line: string) => {
+		let write = kinds.get(kind);
+		if (!write) kinds.set(kind, (write = throttledLog(log, intervalMs, now)));
+		write(line);
+	};
+}

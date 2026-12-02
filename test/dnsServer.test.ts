@@ -4,7 +4,7 @@ import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createBuckets, MAX_BUCKETS, networkOf, startDnsServer, take } from '../src/dns/server';
+import { BUCKETS, bucketOf, createBuckets, networkOf, startDnsServer, take } from '../src/dns/server';
 import { createSigner, generateKeyPem } from '../src/dns/dnssec';
 import { RCODE, TYPE } from '../src/dns/zone';
 import { runDnsKey } from '../src/dnsKey';
@@ -133,18 +133,37 @@ describe('nameserver limits', () => {
 	const web = encodeWebRecords([{ host: '', type: 'A', value: '192.0.2.7' }]);
 	const world = () => setup({ names: { 'alice.erg': { tokenId: 'a1'.repeat(32) } }, boxes: [recordBox({ name: 'alice.erg', tokenId: 'a1'.repeat(32), web })] });
 
-	it('sends new networks to one shared bucket once the table is full, and keeps the networks it has', () => {
+	it('keeps answering new real networks through a flood from 320,000 random networks', () => {
 		const buckets = createBuckets();
-		for (let n = 0; n < MAX_BUCKETS; n += 1) expect(take(buckets, `k${n}`, 10)).toBe(true);
-		expect(buckets.table.size).toBe(MAX_BUCKETS);
-		// New networks share a small overflow bucket: some get through, then none.
+		const byte = () => Math.floor(Math.random() * 256);
+		const group = () => Math.floor(Math.random() * 0x10000).toString(16);
+		const spoofed = () => (Math.random() < 0.5 ? `${byte()}.${byte()}.${byte()}.${byte()}` : `2a0${byte() % 10}:${group()}:${group()}:${group()}::1`);
+		const real = ['192.0.2.1', '198.51.100.1', '203.0.113.1', ...Array.from({ length: 10 }, (_, n) => `2001:db8:${n + 1}::1`)].map(networkOf);
+		expect(new Set(real).size).toBe(13);
+		const start = Date.now();
+		let answered = 0;
+		// 16 seconds of 20,000 queries a second from new random networks. After the
+		// first 120,000, the real networks start: 5 queries a second each for 10
+		// seconds (the default rate is 20).
+		for (let ms = 0; ms < 16_000; ms += 1) {
+			for (let n = 0; n < 20; n += 1) take(buckets, networkOf(spoofed()), 20, start + ms);
+			if (ms >= 6000 && ms % 200 === 0) for (const network of real) if (take(buckets, network, 20, start + ms)) answered += 1;
+		}
+		expect(answered).toBe(50 * 13);
+		// The same fixed array as at the start.
+		expect([buckets.tokens.length, buckets.at.length]).toEqual([BUCKETS, BUCKETS]);
+		// A network that sends too much is still limited: burst 40, then 20 a second.
 		let through = 0;
-		for (let n = 0; n < 1000; n += 1) if (take(buckets, `new${n}`, 10)) through += 1;
-		expect(through).toBeGreaterThan(0);
-		expect(through).toBeLessThan(100);
-		expect(buckets.table.size).toBe(MAX_BUCKETS);
-		// A network already in the table keeps its own bucket.
-		expect(take(buckets, 'k1', 10)).toBe(true);
+		for (let n = 0; n < 100; n += 1) if (take(buckets, networkOf('2001:db8:ff::1'), 20, start + 16_000)) through += 1;
+		expect(through).toBe(40);
+	});
+
+	it('picks buckets with a random key, so they differ from one process to the next', () => {
+		const one = createBuckets();
+		const other = createBuckets();
+		const networks = Array.from({ length: 200 }, (_, n) => networkOf(`10.${n}.0.1`));
+		expect(networks.filter((network) => bucketOf(one, network) === bucketOf(other, network)).length).toBeLessThan(5);
+		expect(new Set(networks.map((network) => bucketOf(one, network))).size).toBeGreaterThan(190);
 	});
 
 	it('counts TCP connections per client network', async () => {
@@ -170,26 +189,52 @@ describe('nameserver limits', () => {
 		}
 	});
 
-	it('counts signed TCP answers against the one signing budget and truncates past it, as over UDP', async () => {
+	it('keeps one signing budget for UDP and one for TCP, and truncates past each', async () => {
 		const { index } = world();
 		await index.refresh();
 		const signer = createSigner(generateKeyPem());
-		// One signature a second, burst 2.
+		// One signature a second over each, burst 2.
 		const { server, port } = await serve({ view: index.view({ maxStaleMs: 900_000 }), rate: 1000, signRate: 1, signer, log: () => {} });
 		try {
+			for (const id of [1, 2]) expect(truncated(await askUdp(port, query('alice.erg', TYPE.A, id, true)))).toBe(false);
+			expect(truncated(await askUdp(port, query('alice.erg', TYPE.A, 3, true)))).toBe(true);
+			// UDP used up its budget; TCP has its own.
 			const client = tcpClient(port);
-			const first = (await client.ask(query('alice.erg', TYPE.A, 1, true)))!;
-			expect([truncated(first), answers(first)]).toEqual([false, 2]);
-			// The second signature comes out of the same budget over UDP.
-			const second = await askUdp(port, query('alice.erg', TYPE.A, 2, true));
-			expect(truncated(second)).toBe(false);
-			const third = (await client.ask(query('alice.erg', TYPE.A, 3, true)))!;
-			expect([truncated(third), answers(third)]).toEqual([true, 0]);
-			expect(truncated(await askUdp(port, query('alice.erg', TYPE.A, 4, true)))).toBe(true);
-			// Unsigned answers are not limited by it.
-			expect(answers((await client.ask(query('alice.erg', TYPE.A, 5)))!)).toBe(1);
+			for (const id of [4, 5]) {
+				const reply = (await client.ask(query('alice.erg', TYPE.A, id, true)))!;
+				expect([truncated(reply), answers(reply)]).toEqual([false, 2]);
+			}
+			const past = (await client.ask(query('alice.erg', TYPE.A, 6, true)))!;
+			expect([truncated(past), answers(past)]).toEqual([true, 0]);
+			// Unsigned answers are not limited by either.
+			expect(answers((await client.ask(query('alice.erg', TYPE.A, 7)))!)).toBe(1);
+			expect(answers(await askUdp(port, query('alice.erg', TYPE.A, 8)))).toBe(1);
 			client.socket.destroy();
 		} finally {
+			server.close();
+		}
+	});
+
+	it('still signs over TCP while a UDP flood asks for signed answers', async () => {
+		const { index } = world();
+		await index.refresh();
+		const signer = createSigner(generateKeyPem());
+		const { server, port } = await serve({ view: index.view({ maxStaleMs: 900_000 }), rate: 100_000, signRate: 10, signer, log: () => {} });
+		const socket = dgram.createSocket('udp4');
+		try {
+			// 200 signed UDP queries at once: past the burst of 20, the answers are truncated.
+			const replies: Buffer[] = [];
+			socket.on('message', (reply) => replies.push(reply));
+			for (let id = 0; id < 200; id += 1) socket.send(query('alice.erg', TYPE.A, id, true), port, '127.0.0.1');
+			for (let wait = 0; wait < 40 && replies.length < 200; wait += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+			expect(replies.filter(truncated).length).toBeGreaterThan(150);
+			// A validating resolver that retries over TCP gets a signed answer.
+			const client = tcpClient(port);
+			const reply = (await client.ask(query('alice.erg', TYPE.A, 500, true)))!;
+			expect([rcode(reply), truncated(reply), answers(reply)]).toEqual([RCODE.NOERROR, false, 2]);
+			client.socket.destroy();
+		} finally {
+			socket.close();
 			server.close();
 		}
 	});

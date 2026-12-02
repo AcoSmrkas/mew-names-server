@@ -498,13 +498,21 @@ describe('index freshness', () => {
 		fake.state.boxes = [];
 		clock += 31 * 60_000;
 		fake.mine();
-		expect(await index.poll()).toBe(false);
-		expect(index.lastError()).toContain('node still holds');
-		// The last good snapshot answers until it is too old; never "burned".
-		expect(index.view({ maxStaleMs: 3_600_000, maxLagBlocks: 2 }).activeNames().has('alice.erg')).toBe(true);
-		expect((await get('/v1/resolve?name=alice.erg')).status).toBe(502);
-		// Once the node has no such box either, the NFT is burned.
+		// The node's UTXO set still holds the box: it stays the holder, and the read succeeds.
+		expect(await index.poll()).toBe(true);
+		expect(index.activeNames().has('alice.erg')).toBe(true);
+		expect((await get('/v1/resolve?name=alice.erg'))).toMatchObject({ status: 200, body: { name: 'alice.erg' } });
+		// Many polls later it still answers: one box the index leaves out never takes the names down.
+		for (let n = 0; n < 5; n += 1) {
+			clock += 31 * 60_000;
+			fake.mine();
+			expect(await index.poll()).toBe(true);
+		}
+		expect((await get('/v1/resolve?name=alice.erg')).status).toBe(200);
+		// Once the node has no such box either, the next full read finds the NFT burned.
 		fake.state.utxo = [];
+		clock += 31 * 60_000;
+		fake.mine();
 		expect(await index.poll()).toBe(true);
 		expect((await get('/v1/resolve?name=alice.erg'))).toMatchObject({ status: 404, body: { status: 'invalid' } });
 	});

@@ -213,9 +213,9 @@ export function createNameIndex(config: IndexConfig) {
 	 * successor), so with a node each candidate is checked against the node's
 	 * UTXO set, and the read fails when none of them is unspent there: the
 	 * successor is not indexed yet. An index can also leave a box out, so with
-	 * a node an empty list means burned only when the node no longer holds
-	 * `known`, the box last seen with the NFT. Without a node, more than one
-	 * candidate fails.
+	 * a node `known`, the box last seen with the NFT, stays the holder while the
+	 * node still holds it (a box never changes), and an empty list means burned
+	 * only once it does not. Without a node, more than one candidate fails.
 	 */
 	async function holderOf(tokenId: string, known?: Box | null): Promise<Box | null> {
 		const items = await source.unspentByTokenId(tokenId);
@@ -228,8 +228,9 @@ export function createNameIndex(config: IndexConfig) {
 		for (const box of candidates) if (await source.isUnspent(box.boxId)) live.push(box);
 		if (live.length === 1) return live[0];
 		if (live.length > 1) throw new Error(`The node holds ${live.length} boxes with one name NFT.`);
+		// One name the index leaves out must not fail the read for every name.
+		if (known?.boxId && (await source.isUnspent(known.boxId))) return known;
 		if (candidates.length) throw new Error('The index lists a spent box for a name NFT; its successor is not indexed yet.');
-		if (known?.boxId && (await source.isUnspent(known.boxId))) throw new Error('The index lists no box for a name NFT that the node still holds.');
 		return null;
 	}
 

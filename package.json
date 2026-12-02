@@ -1,6 +1,6 @@
 {
   "name": "mew-names-server",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Self-hostable nameserver and resolver API for Mew Names (.erg / .ergo)",
   "license": "MIT",
   "private": true,
